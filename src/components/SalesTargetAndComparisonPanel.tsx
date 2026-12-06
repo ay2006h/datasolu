@@ -17,7 +17,7 @@ import {
   formatCurrency,
   autoDetectSalesMapping,
 } from '../utils/analyticsEngine';
-import { parseExcelFile } from '../utils/excelParser';
+import { parseExcelFile, parseDateValue } from '../utils/excelParser';
 import { usePagination } from '../hooks/usePagination';
 import { Pagination } from './ui/Pagination';
 
@@ -41,8 +41,12 @@ const computeRowsAggregate = (
   rows: Record<string, any>[],
   mapping: SalesColumnMapping
 ): AggregatedPeriodStats => {
-  const revIsUnit = isUnitPriceColumn(mapping.revenueCol);
-  const costIsUnit = isUnitCostColumn(mapping.costCol);
+  const revIsUnit =
+    mapping.revenueType === 'unit_price' ||
+    (mapping.revenueType === undefined && isUnitPriceColumn(mapping.revenueCol));
+  const costIsUnit =
+    mapping.costType === 'unit_cost' ||
+    (mapping.costType === undefined && isUnitCostColumn(mapping.costCol));
 
   let totalRevenue = 0;
   let totalProfit = 0;
@@ -53,7 +57,7 @@ const computeRowsAggregate = (
 
   rows.forEach((row) => {
     const rawQty = mapping.qtyCol ? parseCleanNumber(row[mapping.qtyCol]) : 1;
-    const effectiveQty = mapping.qtyCol ? (rawQty > 0 ? rawQty : 1) : 1;
+    const effectiveQty = mapping.qtyCol ? rawQty : 1;
 
     const rawRev = mapping.revenueCol ? parseCleanNumber(row[mapping.revenueCol]) : 0;
     const rowRev = revIsUnit && mapping.qtyCol ? rawRev * effectiveQty : rawRev;
@@ -212,6 +216,51 @@ export const SalesTargetAndComparisonPanel: React.FC<SalesTargetAndComparisonPan
           currLabelEn: 'Current',
           prevStats,
           currStats: currentStats,
+        };
+      }
+    }
+
+    // Sort chronologically by dateCol before splitting 1st half vs 2nd half
+    if (mapping.dateCol) {
+      const datedRows = sheet.rows
+        .map((r) => ({ row: r, dt: parseDateValue(r[mapping.dateCol]) }))
+        .filter((x): x is { row: Record<string, any>; dt: Date } => x.dt !== null)
+        .sort((a, b) => a.dt.getTime() - b.dt.getTime());
+
+      if (datedRows.length >= 2) {
+        const formatIso = (d: Date) =>
+          `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        const minMs = datedRows[0].dt.getTime();
+        const maxMs = datedRows[datedRows.length - 1].dt.getTime();
+        const midMs = Math.floor((minMs + maxMs) / 2);
+
+        let firstHalf = datedRows.filter((x) => x.dt.getTime() <= midMs);
+        let secondHalf = datedRows.filter((x) => x.dt.getTime() > midMs);
+        if (firstHalf.length === 0 || secondHalf.length === 0) {
+          const halfIdx = Math.max(1, Math.floor(datedRows.length / 2));
+          firstHalf = datedRows.slice(0, halfIdx);
+          secondHalf = datedRows.slice(halfIdx);
+        }
+
+        const p1Start = formatIso(firstHalf[0].dt);
+        const p1End = formatIso(firstHalf[firstHalf.length - 1].dt);
+        const p2Start = formatIso(secondHalf[0].dt);
+        const p2End = formatIso(secondHalf[secondHalf.length - 1].dt);
+
+        return {
+          mode: 'auto_split' as const,
+          prevLabelAr: `النصف الأول (${p1Start} → ${p1End})`,
+          prevLabelEn: `First Half (${p1Start} → ${p1End})`,
+          currLabelAr: `النصف الثاني (${p2Start} → ${p2End})`,
+          currLabelEn: `Second Half (${p2Start} → ${p2End})`,
+          prevStats: computeRowsAggregate(
+            firstHalf.map((x) => x.row),
+            mapping
+          ),
+          currStats: computeRowsAggregate(
+            secondHalf.map((x) => x.row),
+            mapping
+          ),
         };
       }
     }

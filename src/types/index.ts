@@ -286,6 +286,55 @@ export interface JulebDailyBranchTotalRow {
   date: string;
   orders: number;
   revenue: number;
+  avgOrderValue?: number;
+  minOrder?: number | null;
+  maxOrder?: number | null;
+}
+
+export interface JulebCashierSaleSummary {
+  cashier: string;
+  orders: number;
+  revenue: number;
+  sharePercent: number;
+  avgOrderValue: number;
+  activeDays: number;
+  dailyAvg: number;
+  highestDayDate?: string | null;
+  highestDayRevenue?: number;
+  lowestDayDate?: string | null;
+  lowestDayRevenue?: number;
+}
+
+export interface JulebDailyCashierSale {
+  date: string;
+  cashier: string;
+  orders: number;
+  revenue: number;
+  avgOrderValue?: number;
+}
+
+export interface JulebPaymentMethodSummary {
+  method: string;
+  isCash: boolean;
+  count: number;
+  total: number;
+  sharePercent: number;
+}
+
+export interface JulebBranchSalesSummary {
+  totalOrders: number;
+  totalRevenue: number;
+  cashTotal: number;
+  nonCashTotal: number;
+  cashSharePercent: number;
+  avgOrderValue: number;
+  activeSalesDays: number;
+  dailyAvgRevenue: number;
+  highestDay?: { date: string; revenue: number; orders: number } | null;
+  lowestDay?: { date: string; revenue: number; orders: number } | null;
+  minOrderValue?: number | null;
+  maxOrderValue?: number | null;
+  cashierCount?: number;
 }
 
 export interface BranchAnalyticsSnapshot {
@@ -311,6 +360,10 @@ export interface BranchAnalyticsSnapshot {
   products: JulebProductSnapshot[];
   dailyItemSales: JulebDailySaleSnapshotRow[];
   dailyBranchTotals?: JulebDailyBranchTotalRow[];
+  cashierSales?: JulebCashierSaleSummary[];
+  dailyCashierSales?: JulebDailyCashierSale[];
+  paymentMethodTotals?: JulebPaymentMethodSummary[];
+  salesSummary?: JulebBranchSalesSummary;
 }
 
 export interface ItemMovementLedgerEntry {

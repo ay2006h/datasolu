@@ -36,36 +36,55 @@ interface SalesMappingAndSwotProps {
   sheet: SheetData;
   mapping: SalesColumnMapping;
   setMapping: React.Dispatch<React.SetStateAction<SalesColumnMapping>>;
+  mode?: 'both' | 'mapping_only' | 'swot_only';
+  defaultCollapsed?: boolean;
 }
 
 export const SalesMappingAndSwot: React.FC<SalesMappingAndSwotProps> = ({
   sheet,
   mapping,
   setMapping,
+  mode = 'both',
+  defaultCollapsed,
 }) => {
   const { language } = useI18n();
   const isAr = language === 'ar';
 
-  const [showMappingPanel, setShowMappingPanel] = useState<boolean>(true);
-  const [mappingConfirmed, setMappingConfirmed] = useState<boolean>(false);
+  const shouldStartCollapsed =
+    defaultCollapsed !== undefined
+      ? defaultCollapsed
+      : Boolean(mapping.revenueCol && mapping.dateCol);
+
+  const [showMappingPanel, setShowMappingPanel] = useState<boolean>(!shouldStartCollapsed);
+  const [mappingConfirmed, setMappingConfirmed] = useState<boolean>(
+    Boolean(mapping.revenueCol && mapping.dateCol)
+  );
+
+  React.useEffect(() => {
+    if (defaultCollapsed && mapping.revenueCol) {
+      setShowMappingPanel(false);
+      setMappingConfirmed(true);
+    }
+  }, [sheet, defaultCollapsed, mapping.revenueCol]);
 
   const swot = React.useMemo(() => {
     return analyzeSalesStrengthsWeaknessesAndTips(sheet, mapping, language);
   }, [sheet, mapping, language]);
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
       {/* STEP 1: Sales Excel Column Mapping Banner & Interactive Panel */}
+      {mode !== 'swot_only' && (
       <div className={`bg-white dark:bg-slate-800/90 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-sm transition-all ${showMappingPanel ? 'overflow-visible' : 'overflow-hidden'}`}>
         {/* Top Bar */}
         <div className="p-4 sm:p-5 border-b border-slate-100 dark:border-slate-700/60 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 flex-wrap">
             <div className="w-9 h-9 rounded-xl bg-brand-100 dark:bg-brand-950 text-brand-700 dark:text-brand-300 flex items-center justify-center">
               <Settings2 className="w-5 h-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
                   {isAr ? 'ربط أعمدة ملف المبيعات' : 'Sales Column Mapping'}
                 </h3>
                 {mappingConfirmed && (
@@ -75,6 +94,35 @@ export const SalesMappingAndSwot: React.FC<SalesMappingAndSwotProps> = ({
                   </span>
                 )}
               </div>
+              {!showMappingPanel && (
+                <div className="flex flex-wrap items-center gap-1.5 mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  {mapping.revenueCol && (
+                    <span className="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 font-bold">
+                      {isAr ? 'المبيعات:' : 'Sales:'} {mapping.revenueCol}
+                    </span>
+                  )}
+                  {mapping.profitCol && (
+                    <span className="px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 font-bold">
+                      {isAr ? 'الربح:' : 'Profit:'} {mapping.profitCol}
+                    </span>
+                  )}
+                  {mapping.dateCol && (
+                    <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-700/60 text-slate-700 dark:text-slate-200 font-bold">
+                      {isAr ? 'التاريخ:' : 'Date:'} {mapping.dateCol}
+                    </span>
+                  )}
+                  {mapping.categoryCol && (
+                    <span className="px-2 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 font-bold">
+                      {isAr ? 'الفئة:' : 'Category:'} {mapping.categoryCol}
+                    </span>
+                  )}
+                  {mapping.salespersonCol && (
+                    <span className="px-2 py-0.5 rounded-md bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 font-bold">
+                      {isAr ? 'الكاشير:' : 'Cashier:'} {mapping.salespersonCol}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
@@ -692,8 +740,10 @@ export const SalesMappingAndSwot: React.FC<SalesMappingAndSwotProps> = ({
           </div>
         )}
       </div>
+      )}
 
       {/* STEP 2: Strengths, Weaknesses & Actionable Sales Improvement Proposals */}
+      {mode !== 'mapping_only' && (
       <div className="space-y-5">
         <div className="flex items-center gap-3">
           <div className="w-9 h-9 rounded-xl bg-brand-100 dark:bg-brand-950 text-brand-700 dark:text-brand-300 flex items-center justify-center">
@@ -852,6 +902,7 @@ export const SalesMappingAndSwot: React.FC<SalesMappingAndSwotProps> = ({
           </div>
         </div>
       </div>
+      )}
     </div>
   );
 };

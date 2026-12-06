@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Chart as ChartJS,
   CategoryScale,
@@ -14,9 +14,16 @@ import {
   Filler,
 } from 'chart.js';
 import { Line, Bar, Doughnut, Radar } from 'react-chartjs-2';
-import { SheetData, TimeGranularity } from '../types';
+import { SalesColumnMapping, SheetData, TimeGranularity } from '../types';
 import { useI18n } from '../locales/i18nContext';
-import { aggregateData, aggregateTimeSeries, formatCurrency } from '../utils/analyticsEngine';
+import {
+  aggregateData,
+  aggregateTimeSeries,
+  formatCurrency,
+  formatNumber,
+  isMonetaryMetricName,
+} from '../utils/analyticsEngine';
+import { parseDateValue } from '../utils/excelParser';
 import { BarChart3, PieChart, TrendingUp, Compass, Layers, Calendar } from 'lucide-react';
 
 ChartJS.register(
@@ -35,20 +42,25 @@ ChartJS.register(
 
 interface ChartsSectionProps {
   sheet: SheetData;
+  mapping?: SalesColumnMapping;
 }
 
-export const ChartsSection: React.FC<ChartsSectionProps> = ({ sheet }) => {
+export const ChartsSection: React.FC<ChartsSectionProps> = ({ sheet, mapping }) => {
   const { t, language, theme } = useI18n();
   const isDark = theme === 'dark';
   const isAr = language === 'ar';
   const { rows, columns } = sheet;
 
   const numericCols = columns.filter((c) => c.type === 'number');
-  const stringCols = columns.filter((c) => c.type === 'string' && c.uniqueCount <= 30);
+  const stringCols = columns.filter(
+    (c) => c.type === 'string' && c.uniqueCount > 1 && c.uniqueCount <= 40
+  );
+  const allStringCols = columns.filter((c) => c.type === 'string');
   const dateCols = columns.filter((c) => c.type === 'date');
 
-  // Auto-detect date column
+  // Auto-detect date column (prioritize mapping)
   const primaryDate =
+    (mapping?.dateCol && columns.some((c) => c.name === mapping.dateCol) ? mapping.dateCol : '') ||
     dateCols.find((c) => {
       const n = c.name.toLowerCase();
       return n.includes('date') || n.includes('تاريخ') || n.includes('التاريخ');
@@ -57,13 +69,56 @@ export const ChartsSection: React.FC<ChartsSectionProps> = ({ sheet }) => {
     columns.find((c) => c.name.toLowerCase().includes('date') || c.name.toLowerCase().includes('تاريخ'))?.name ||
     '';
 
-  const primaryNum = numericCols[0]?.name || '';
-  const primaryCat = stringCols[0]?.name || columns[0]?.name || '';
+  const primaryNum =
+    (mapping?.revenueCol && columns.some((c) => c.name === mapping.revenueCol)
+      ? mapping.revenueCol
+      : '') ||
+    numericCols.find((c) => /revenue|sales|مبيعات|إيراد|ايراد|مبلغ/i.test(c.name))?.name ||
+    numericCols[0]?.name ||
+    '';
+
+  const primaryCat =
+    (mapping?.categoryCol && columns.some((c) => c.name === mapping.categoryCol)
+      ? mapping.categoryCol
+      : '') ||
+    (mapping?.salespersonCol && columns.some((c) => c.name === mapping.salespersonCol)
+      ? mapping.salespersonCol
+      : '') ||
+    stringCols[0]?.name ||
+    allStringCols[0]?.name ||
+    columns[0]?.name ||
+    '';
+
+  const suggestedGranularity = useMemo<TimeGranularity>(() => {
+    if (!primaryDate) return 'month';
+    let minMs = Infinity;
+    let maxMs = -Infinity;
+    for (const r of rows) {
+      const d = parseDateValue(r[primaryDate]);
+      if (d) {
+        const ms = d.getTime();
+        if (ms < minMs) minMs = ms;
+        if (ms > maxMs) maxMs = ms;
+      }
+    }
+    if (isFinite(minMs) && isFinite(maxMs) && (maxMs - minMs) / 86400000 <= 120) {
+      return 'day';
+    }
+    return 'month';
+  }, [rows, primaryDate]);
 
   // State for user selectable metric and time granularity
   const [selectedNumCol, setSelectedNumCol] = useState(primaryNum);
-  const [timeGranularity, setTimeGranularity] = useState<TimeGranularity>('month');
+  const [timeGranularity, setTimeGranularity] = useState<TimeGranularity>(suggestedGranularity);
+
+  useEffect(() => {
+    setSelectedNumCol(primaryNum);
+    setTimeGranularity(suggestedGranularity);
+  }, [sheet, primaryNum, suggestedGranularity]);
+
   const activeMetric = selectedNumCol || primaryNum;
+  const isMonetary = isMonetaryMetricName(activeMetric);
+  const fmtVal = (v: number) => (isMonetary ? formatCurrency(v, isAr) : formatNumber(v));
 
   // 1. Time series data using full chronological aggregateTimeSeries
   const timeData = useMemo(() => {
@@ -71,18 +126,35 @@ export const ChartsSection: React.FC<ChartsSectionProps> = ({ sheet }) => {
     return aggregateTimeSeries(rows, primaryDate, activeMetric, timeGranularity, 'sum', language);
   }, [rows, primaryDate, activeMetric, timeGranularity, language]);
 
-  // 2. Category breakdown data
+  // 2. Category breakdown data (sorted descending so top categories lead cleanly)
   const catData = useMemo(() => {
     if (!primaryCat || !activeMetric) return { labels: [], values: [] };
-    return aggregateData(rows, primaryCat, activeMetric, 'sum');
+    const agg = aggregateData(rows, primaryCat, activeMetric, 'sum');
+    const paired = agg.labels
+      .map((l, i) => ({ l, v: agg.values[i] }))
+      .sort((a, b) => b.v - a.v);
+    return { labels: paired.map((p) => p.l), values: paired.map((p) => p.v) };
   }, [rows, primaryCat, activeMetric]);
 
-  // 3. Status or Secondary dimension share
-  const statusCol = columns.find((c) => c.type === 'status') || stringCols[1] || stringCols[0];
+  // 3. Secondary Share Breakdown (Cashier / Multi-value Status / Secondary Category — summed by activeMetric)
+  const shareCol =
+    columns.find(
+      (c) =>
+        c.name === mapping?.salespersonCol && c.name !== primaryCat && c.uniqueCount > 1
+    ) ||
+    columns.find((c) => c.type === 'status' && c.uniqueCount > 1) ||
+    stringCols.find((c) => c.name !== primaryCat) ||
+    columns.find((c) => c.name === primaryCat);
+
   const shareData = useMemo(() => {
-    if (!statusCol || !activeMetric) return { labels: [], values: [] };
-    return aggregateData(rows, statusCol.name, activeMetric, 'count');
-  }, [rows, statusCol, activeMetric]);
+    if (!shareCol || !activeMetric) return { labels: [], values: [] };
+    const agg = aggregateData(rows, shareCol.name, activeMetric, 'sum');
+    const paired = agg.labels
+      .map((l, i) => ({ l, v: agg.values[i] }))
+      .sort((a, b) => b.v - a.v)
+      .slice(0, 8);
+    return { labels: paired.map((p) => p.l), values: paired.map((p) => p.v) };
+  }, [rows, shareCol, activeMetric]);
 
   // Chart options common theme
   const textColor = isDark ? '#94a3b8' : '#64748b';
@@ -111,7 +183,7 @@ export const ChartsSection: React.FC<ChartsSectionProps> = ({ sheet }) => {
         titleFont: { family: 'Cairo, Inter, sans-serif', weight: 'bold' as const },
         callbacks: {
           label: (context: any) => {
-            return `${context.dataset.label}: ${formatCurrency(context.raw, isAr)}`;
+            return `${context.dataset.label}: ${fmtVal(context.raw)}`;
           },
         },
       },
@@ -318,7 +390,7 @@ export const ChartsSection: React.FC<ChartsSectionProps> = ({ sheet }) => {
                 <PieChart className="w-4 h-4" />
               </div>
               <h4 className="text-sm font-bold text-slate-900 dark:text-white">
-                {t.charts.distributionShare} ({statusCol?.name || primaryCat})
+                {t.charts.distributionShare} ({shareCol?.name || primaryCat})
               </h4>
             </div>
           </div>

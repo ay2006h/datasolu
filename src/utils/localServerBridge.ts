@@ -11,7 +11,7 @@ import {
 import { analyzeColumns } from './excelParser';
 
 export const EXPECTED_SERVER_VERSION = '3.4.0';
-export const EXPECTED_EXTENSION_VERSION = '2.4.1';
+export const EXPECTED_EXTENSION_VERSION = '2.4.2';
 
 const LOCAL_SYNC_ENDPOINTS = ['http://127.0.0.1:8080', 'http://localhost:8080'];
 const LOCAL_PRINT_ENDPOINTS = ['http://127.0.0.1:9123', 'http://localhost:9123'];
@@ -434,13 +434,39 @@ function buildSheet(name: string, rows: Record<string, any>[]): SheetData {
   };
 }
 
+const SNAPSHOT_NON_REAL_CODES = new Set([
+  'TIPS', 'TIP', 'DISC', 'DISCOUNT', 'ICN', 'GIFT', 'COUPON', 'LOYALTY',
+  'ROUND', 'ROUNDING', 'DELIVERY', 'SHIPPING', 'DEPOSIT', 'DOWNPAYMENT',
+  'EXPENSE', 'FEE', 'TAX', 'ADJ', 'UNKNOWN', 'CREDIT_NOTE', 'SERVICE',
+]);
+const SNAPSHOT_NON_REAL_NAMES_RE =
+  /^(tips?|discount|loyalty\s*benefit|gift[\s-]*coupon|unknown\s*product|invoice\s*credit\s*note|credit\s*note|down\s*payment|cash\s*rounding|rounding|delivery(\s*charges?)?|shipping|service\s*charge|pos\s*discount|global\s*discount|خصم|خصومات|إكرامية|كوبون|قسيمة(\s*هدايا)?|نقاط\s*الولاء|إشعار\s*دائن|دفعة\s*مقدمة|تقريب\s*نقدي|منتج\s*غير\s*معروف|رسوم\s*توصيل)$/i;
+
+export function isRealSnapshotProduct(p: {
+  name?: string;
+  code?: string;
+  barcode?: string;
+  onHand?: number;
+}): boolean {
+  if (!p) return false;
+  const code = String(p.code || '').trim();
+  const upperCode = code.toUpperCase();
+  if (upperCode && SNAPSHOT_NON_REAL_CODES.has(upperCode)) return false;
+  const name = String(p.name || '').trim();
+  if (name && SNAPSHOT_NON_REAL_NAMES_RE.test(name)) return false;
+  const barcode = String(p.barcode || '').trim();
+  if (!code && !barcode) return false;
+  return true;
+}
+
 export function buildWorkbooksFromSnapshot(
   snapshot: BranchAnalyticsSnapshot,
   lang: Language
 ): { salesWorkbook: WorkbookData; inventoryWorkbook: WorkbookData } {
   const isAr = lang === 'ar';
   const branchName = snapshot.branchName || snapshot.branch?.name || (isAr ? 'الفرع' : 'Branch');
-  const prodMap = new Map(snapshot.products.map((p) => [p.id, p]));
+  const realProducts = (snapshot.products || []).filter((p) => isRealSnapshotProduct(p));
+  const prodMap = new Map(realProducts.map((p) => [p.id, p]));
   const syncedDate = snapshot.syncedAt ? new Date(snapshot.syncedAt) : new Date();
   const fallbackDate = snapshot.endDate || syncedDate.toISOString().split('T')[0];
 
@@ -456,7 +482,9 @@ export function buildWorkbooksFromSnapshot(
   const colCost = isAr ? 'التكلفة' : 'Cost';
   const colProfit = isAr ? 'صافي الربح' : 'Profit';
   const colTx = isAr ? 'عدد العمليات' : 'Transactions';
-  const colStatus = isAr ? 'حالة الطلب' : 'Status';
+  const colCashier = isAr ? 'الكاشير / الصيدلي' : 'Cashier';
+  const colOrders = isAr ? 'عدد الفواتير' : 'Orders Count';
+  const colAvgBasket = isAr ? 'متوسط الفاتورة' : 'Avg Basket';
   const colFirstIn = isAr ? 'تاريخ أول دخول' : 'First Entry Date';
   const colLastIn = isAr ? 'تاريخ آخر دخول' : 'Last Entry Date';
   const colLastSale = isAr ? 'تاريخ آخر بيع' : 'Last Sale Date';
@@ -467,10 +495,15 @@ export function buildWorkbooksFromSnapshot(
   const salesRows: Record<string, any>[] = [];
   const inventoryRows: Record<string, any>[] = [];
 
-  for (const s of snapshot.dailyItemSales || []) {
+  const sortedDailySales = [...(snapshot.dailyItemSales || [])].sort((a, b) =>
+    String(a.d || '').localeCompare(String(b.d || ''))
+  );
+
+  for (const s of sortedDailySales) {
     const p = prodMap.get(s.p);
-    const itemName = p?.name || `#${s.p}`;
-    const catName = p?.category || (isAr ? 'عام' : 'General');
+    if (!p) continue;
+    const itemName = p.name || `#${s.p}`;
+    const catName = p.category || (isAr ? 'عام' : 'General');
     const qty = Number(s.q) || 0;
     const rev = Math.round((Number(s.r) || 0) * 100) / 100;
     const cost =
@@ -484,17 +517,17 @@ export function buildWorkbooksFromSnapshot(
 
     soldProductIds.add(s.p);
 
+    // Put Revenue first among numeric columns so charts/comparisons default cleanly to Monetary Sales
     salesRows.push({
       [colDate]: s.d,
       [colItem]: itemName,
       [colCat]: catName,
       [colBranch]: branchName,
-      [colSoldQty]: qty,
       [colRev]: rev,
       [colCost]: cost,
       [colProfit]: profit,
+      [colSoldQty]: qty,
       [colTx]: tx,
-      [colStatus]: isAr ? 'مكتمل' : 'Completed',
     });
 
     inventoryRows.push({
@@ -516,8 +549,8 @@ export function buildWorkbooksFromSnapshot(
     });
   }
 
-  // Add zero-sales stocked / received products so dead stock, new arrivals & stale items appear in Inventory
-  for (const p of snapshot.products || []) {
+  // Add zero-sales stocked / received real products so dead stock, new arrivals & stale items appear in Inventory
+  for (const p of realProducts) {
     if (soldProductIds.has(p.id)) continue;
     inventoryRows.push({
       [colDate]: fallbackDate,
@@ -538,20 +571,48 @@ export function buildWorkbooksFromSnapshot(
     });
   }
 
-  const branchSummaryRows = (snapshot.dailyBranchTotals || []).map((b) => ({
-    [colDate]: b.date,
-    [colBranch]: branchName,
-    [isAr ? 'عدد الفواتير' : 'Orders Count']: b.orders,
-    [colRev]: b.revenue,
-  }));
+  const cashierDailyRows = [...(snapshot.dailyCashierSales || [])]
+    .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')))
+    .map((c) => ({
+      [colDate]: c.date,
+      [colCashier]: c.cashier,
+      [colBranch]: branchName,
+      [colRev]: Math.round((Number(c.revenue) || 0) * 100) / 100,
+      [colOrders]: Number(c.orders) || 0,
+      [colAvgBasket]:
+        c.avgOrderValue !== undefined
+          ? Math.round((Number(c.avgOrderValue) || 0) * 100) / 100
+          : c.orders > 0
+          ? Math.round((Number(c.revenue) / Number(c.orders)) * 100) / 100
+          : 0,
+    }));
+
+  const branchSummaryRows = [...(snapshot.dailyBranchTotals || [])]
+    .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')))
+    .map((b) => ({
+      [colDate]: b.date,
+      [colBranch]: branchName,
+      [colRev]: Math.round((Number(b.revenue) || 0) * 100) / 100,
+      [colOrders]: Number(b.orders) || 0,
+      [colAvgBasket]:
+        b.avgOrderValue !== undefined
+          ? Math.round((Number(b.avgOrderValue) || 0) * 100) / 100
+          : b.orders > 0
+          ? Math.round((Number(b.revenue) / Number(b.orders)) * 100) / 100
+          : 0,
+    }));
 
   const salesSheetName = isAr ? 'مبيعات الفرع اليومية' : 'Branch Daily Sales';
+  const cashierSheetName = isAr ? 'مبيعات الكاشير اليومية' : 'Daily Cashier Sales';
   const summarySheetName = isAr ? 'ملخص المبيعات اليومي' : 'Daily Branch Summary';
   const invSheetName = isAr ? 'حركة الأصناف والمخزون' : 'SKU Movement & Stock';
 
   const salesSheets: Record<string, SheetData> = {
     [salesSheetName]: buildSheet(salesSheetName, salesRows),
   };
+  if (cashierDailyRows.length > 0) {
+    salesSheets[cashierSheetName] = buildSheet(cashierSheetName, cashierDailyRows);
+  }
   if (branchSummaryRows.length > 0) {
     salesSheets[summarySheetName] = buildSheet(summarySheetName, branchSummaryRows);
   }

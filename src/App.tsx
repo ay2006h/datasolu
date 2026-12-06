@@ -12,6 +12,7 @@ import { PivotTable } from './components/PivotTable';
 import { ProductInventoryAnalysis } from './components/ProductInventoryAnalysis';
 import { SalesMappingAndSwot } from './components/SalesMappingAndSwot';
 import { SalesTargetAndComparisonPanel } from './components/SalesTargetAndComparisonPanel';
+import { SalesBranchPerformancePanel } from './components/SalesBranchPerformancePanel';
 import { StockMarketAnalysis } from './components/StockMarketAnalysis';
 import { ServerGuidePage } from './components/ServerGuidePage';
 import { DeadStockAnalysisPage } from './components/DeadStockAnalysisPage';
@@ -490,11 +491,35 @@ export const App: React.FC = () => {
     []
   );
 
-  // Dynamic calculations for Sales Mode (respecting salesMapping & salesCurrency)
+  // Live Juleb snapshot only applies when active Sales workbook is from Juleb Live Sync
+  const isLiveJulebSalesWorkbook = Boolean(
+    salesWorkbook?.fileName &&
+      (salesWorkbook.fileName.startsWith('جوليب_مباشر_') ||
+        salesWorkbook.fileName.startsWith('Juleb_Live_'))
+  );
+  const matchedLiveSnapshot = isLiveJulebSalesWorkbook ? liveSnapshot : null;
+
+  const cashierSheetName = isAr ? 'مبيعات الكاشير اليومية' : 'Daily Cashier Sales';
+  const hasCashierSheet = Boolean(salesWorkbook?.sheets?.[cashierSheetName]);
+
+  const openCashierDailySheet = useCallback(() => {
+    if (!salesWorkbook || !salesWorkbook.sheets?.[cashierSheetName]) return;
+    setSalesWorkbook({ ...salesWorkbook, activeSheet: cashierSheetName });
+    setActiveTab('table');
+  }, [salesWorkbook, cashierSheetName]);
+
+  const hasMultiValueStatusCol = useMemo(() => {
+    if (!activeSalesSheet || isLiveJulebSalesWorkbook) return false;
+    return activeSalesSheet.columns.some(
+      (c) => c.type === 'status' && c.uniqueCount > 1
+    );
+  }, [activeSalesSheet, isLiveJulebSalesWorkbook]);
+
+  // Dynamic calculations for Sales Mode (respecting salesMapping, salesCurrency & matchedLiveSnapshot)
   const kpis = useMemo(() => {
     if (!activeSalesSheet) return [];
-    return computeKpiMetrics(activeSalesSheet, language, salesMapping);
-  }, [activeSalesSheet, language, salesMapping, salesCurrency]);
+    return computeKpiMetrics(activeSalesSheet, language, salesMapping, matchedLiveSnapshot);
+  }, [activeSalesSheet, language, salesMapping, salesCurrency, matchedLiveSnapshot]);
 
   const businessStatus = useMemo(() => {
     if (!activeSalesSheet) {
@@ -511,8 +536,8 @@ export const App: React.FC = () => {
 
   const insights = useMemo(() => {
     if (!activeSalesSheet) return [];
-    return generateBusinessInsights(activeSalesSheet, language);
-  }, [activeSalesSheet, language]);
+    return generateBusinessInsights(activeSalesSheet, language, salesMapping, matchedLiveSnapshot);
+  }, [activeSalesSheet, language, salesMapping, matchedLiveSnapshot]);
 
   const handleSalesSheetChange = (sheetName: string) => {
     if (!salesWorkbook) return;
@@ -1174,29 +1199,49 @@ export const App: React.FC = () => {
             </section>
 
             {activeSalesSheet && (
-              <div id="dashboard-export-area" key={salesCurrency} className="space-y-8">
-                {/* 1. Sales Column Mapping + Strengths, Weaknesses & Improvement Proposals */}
+              <div id="dashboard-export-area" key={salesCurrency} className="space-y-6">
+                {/* Compact Column Mapping Bar on Overview & SWOT */}
                 {(activeTab === 'dashboard' || activeTab === 'swot') && (
                   <section>
                     <SalesMappingAndSwot
                       sheet={activeSalesSheet}
                       mapping={salesMapping}
                       setMapping={handleUpdateSalesMapping}
+                      mode={activeTab === 'swot' ? 'both' : 'mapping_only'}
+                      defaultCollapsed={true}
                     />
                   </section>
                 )}
 
-                {/* 2. Executive Summary KPIs */}
-                {(activeTab === 'dashboard' || activeTab === 'charts') && (
+                {/* Executive Summary KPIs (Accurate Revenue, Net Profit, Orders & Basket, Peak/Lowest Day) */}
+                {activeTab === 'dashboard' && (
                   <section className="space-y-3">
                     <KpiCards metrics={kpis} />
                   </section>
                 )}
 
-                {/* 2.5 Monthly Sales & Profit Target Gauge + Period-over-Period File Comparison */}
-                {(activeTab === 'dashboard' ||
-                  activeTab === 'periods' ||
-                  activeTab === 'charts') && (
+                {/* Cashier Performance, Payment Methods (Cash vs Non-Cash) & Daily Min/Max Sales */}
+                {(activeTab === 'dashboard' || activeTab === 'cashiers') && (
+                  <section>
+                    <SalesBranchPerformancePanel
+                      sheet={activeSalesSheet}
+                      mapping={salesMapping}
+                      liveSnapshot={matchedLiveSnapshot}
+                      onTriggerSync={
+                        serverStatus.extensionReady
+                          ? () => handleLiveSyncFromJuleb(syncPeriodDays, false)
+                          : undefined
+                      }
+                      syncingLive={syncingLive}
+                      compact={activeTab === 'dashboard'}
+                      hasCashierSheet={hasCashierSheet}
+                      onOpenCashierSheet={openCashierDailySheet}
+                    />
+                  </section>
+                )}
+
+                {/* Monthly Sales & Profit Target Gauge + Chronological Period Split Comparison */}
+                {(activeTab === 'dashboard' || activeTab === 'periods') && (
                   <section>
                     <SalesTargetAndComparisonPanel
                       sheet={activeSalesSheet}
@@ -1205,52 +1250,51 @@ export const App: React.FC = () => {
                   </section>
                 )}
 
-                {/* 3. Business Status & Health Overview */}
-                {(activeTab === 'dashboard' || activeTab === 'charts') && (
-                  <section>
-                    <BusinessStatusOverview statusData={businessStatus} />
+                {/* Daily / Monthly Trend & Visual Charts */}
+                {(activeTab === 'periods' || activeTab === 'charts') && (
+                  <section className="space-y-6">
+                    <PeriodComparison
+                      sheet={activeSalesSheet}
+                      mapping={salesMapping}
+                      liveSnapshot={matchedLiveSnapshot}
+                    />
+                    <ChartsSection
+                      sheet={activeSalesSheet}
+                      mapping={salesMapping}
+                    />
                   </section>
                 )}
 
-                {/* 4. Time Period Comparison */}
-                {(activeTab === 'dashboard' ||
-                  activeTab === 'periods' ||
-                  activeTab === 'charts') && (
-                  <section>
-                    <PeriodComparison sheet={activeSalesSheet} />
-                  </section>
-                )}
-
-                {/* 5. Visual Analytics & Charts Section */}
-                {(activeTab === 'dashboard' || activeTab === 'charts') && (
-                  <section>
-                    <ChartsSection sheet={activeSalesSheet} />
-                  </section>
-                )}
-
-                {/* 6. Executive Automated Insights */}
-                {activeTab === 'dashboard' && (
+                {/* Executive Automated Insights */}
+                {(activeTab === 'dashboard' || activeTab === 'swot') && insights.length > 0 && (
                   <section>
                     <SmartInsightsCard insights={insights} />
                   </section>
                 )}
 
-                {/* 7. Custom Chart Builder */}
-                {(activeTab === 'dashboard' || activeTab === 'builder') && (
+                {/* Business Status only shown for manual sheets with real multi-value status */}
+                {activeTab === 'dashboard' && hasMultiValueStatusCol && (
+                  <section>
+                    <BusinessStatusOverview statusData={businessStatus} />
+                  </section>
+                )}
+
+                {/* Custom Chart Builder */}
+                {activeTab === 'builder' && (
                   <section>
                     <CustomChartBuilder sheet={activeSalesSheet} />
                   </section>
                 )}
 
-                {/* 8. Pivot Table */}
-                {(activeTab === 'dashboard' || activeTab === 'pivot') && (
+                {/* Pivot Table */}
+                {activeTab === 'pivot' && (
                   <section>
                     <PivotTable sheet={activeSalesSheet} />
                   </section>
                 )}
 
-                {/* 9. Detailed Data Table */}
-                {(activeTab === 'dashboard' || activeTab === 'table') && (
+                {/* Detailed Data Table */}
+                {activeTab === 'table' && (
                   <section>
                     <DataTable sheet={activeSalesSheet} />
                   </section>

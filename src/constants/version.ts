@@ -1,5 +1,5 @@
-export const APP_VERSION = 'v3.1.0';
-export const APP_VERSION_NUMBER = '3.1.0';
+export const APP_VERSION = 'v3.2.0';
+export const APP_VERSION_NUMBER = '3.2.0';
 export const APP_LAST_UPDATED = '2026-12-06';
 
 export interface VersionChangelogItem {
@@ -12,6 +12,24 @@ export interface VersionChangelogItem {
 }
 
 export const VERSION_CHANGELOG: VersionChangelogItem[] = [
+  {
+    version: 'v3.2.0',
+    date: '2026-12-06',
+    titleAr: 'إصلاح استخراج الأصناف الفعلية، مبيعات الكاشير وطرق الدفع، وإعادة تنظيم قسم المبيعات',
+    titleEn: 'Real Product Filtering, Live Cashier & Payment Extraction, and Reorganized Sales Workspace',
+    highlightsAr: [
+      'استبعاد أصناف النظام غير الفعلية والخدمات والأصناف بدون رقم صنف (مثل Tips وDiscount وLoyalty Benefit) تلقائياً في الإضافة v2.4.2 وفي استيراد DataSolu.',
+      'سحب أداء الكاشير والصيادلة (المبيعات، النسبة %، الفواتير، متوسط السلة، أعلى وأدنى يوم) وتوزيع طرق الدفع (الكاش مقابل الشبكة) مباشرة من جوليب.',
+      'إصلاح حسابات مؤشرات المبيعات (إزالة النسب الثابتة، عدم خلط الكمية بالعملة في الرسوم ومقارنة الفترات، وترتيب البيانات زمنياً قبل المقارنة).',
+      'إعادة ترتيب صفحات قسم المبيعات لتظهر اللوحة التنفيذية وأداء الكاشير والمقارنات بوضوح دون تكديس.',
+    ],
+    highlightsEn: [
+      'Filters out POS system/service entries and items missing real SKU codes in Extension v2.4.2 and DataSolu snapshots.',
+      'Extracts per-cashier revenue, share %, orders, avg basket, daily peak/low, and payment method mix directly from Juleb.',
+      'Fixes KPI growth calculations, defaults charts/period comparisons to Monetary Sales instead of Qty, and sorts rows chronologically before splitting periods.',
+      'Reorganizes Sales workspace sub-tabs for clearer layout and focus.',
+    ],
+  },
   {
     version: 'v3.1.0',
     date: '2026-12-06',

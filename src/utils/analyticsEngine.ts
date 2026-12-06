@@ -1,6 +1,9 @@
 import {
+  BranchAnalyticsSnapshot,
   BusinessStatusSummary,
   ColumnInfo,
+  JulebCashierSaleSummary,
+  JulebPaymentMethodSummary,
   KpiMetric,
   SalesColumnMapping,
   SalesSwotAnalysis,
@@ -60,234 +63,449 @@ export const isUnitCostColumn = (colName?: string): boolean => {
   );
 };
 
+export interface SalesExecutiveSummary {
+  totalRevenue: number;
+  totalCost: number;
+  totalProfit: number;
+  profitMarginPercent: number;
+  totalOrders: number;
+  avgOrderValue: number;
+  totalSoldQty: number;
+  activeSalesDays: number;
+  dailyAvgRevenue: number;
+  highestDay: { date: string; revenue: number; orders: number } | null;
+  lowestDay: { date: string; revenue: number; orders: number } | null;
+  minOrderValue: number | null;
+  maxOrderValue: number | null;
+  growthPercent: number | null;
+  profitGrowthPercent: number | null;
+  cashierList: JulebCashierSaleSummary[];
+  paymentMethods: JulebPaymentMethodSummary[];
+  cashTotal: number;
+  nonCashTotal: number;
+  cashSharePercent: number;
+  dailySeries: { date: string; revenue: number; profit: number; orders: number }[];
+  source: 'juleb_orders' | 'sheet_rows';
+}
+
+export const formatNumber = (val: number, maxFrac = 2): string => {
+  const n = Number(val) || 0;
+  return n.toLocaleString(undefined, { maximumFractionDigits: maxFrac });
+};
+
+export const isMonetaryMetricName = (metricName?: string): boolean => {
+  if (!metricName) return true;
+  const n = metricName.toLowerCase();
+  return !/(qty|quantity|count|units|orders|transactions|الكمية|كمية|عدد\s*الفواتير|عدد\s*العمليات|العدد|مرات)/i.test(n);
+};
+
+export const computeSalesExecutiveSummary = (
+  sheet: SheetData,
+  salesMapping?: SalesColumnMapping,
+  liveSnapshot?: BranchAnalyticsSnapshot | null
+): SalesExecutiveSummary => {
+  const { rows, columns } = sheet;
+  const numericCols = columns.filter((c) => c.type === 'number');
+  const mapping = salesMapping || autoDetectSalesMapping(columns);
+
+  const revColName =
+    (mapping.revenueCol && columns.some((c) => c.name === mapping.revenueCol) ? mapping.revenueCol : '') ||
+    numericCols.find((c) => /revenue|sales|مبيعات|إيراد|ايراد|مبلغ/i.test(c.name))?.name ||
+    numericCols[0]?.name ||
+    '';
+  const profitColName =
+    (mapping.profitCol && columns.some((c) => c.name === mapping.profitCol) ? mapping.profitCol : '') ||
+    numericCols.find((c) => c.name !== revColName && /profit|ربح|أرباح|ارباح|صافي/i.test(c.name))?.name ||
+    '';
+  const costColName =
+    (mapping.costCol && columns.some((c) => c.name === mapping.costCol) ? mapping.costCol : '') ||
+    numericCols.find((c) => c.name !== revColName && c.name !== profitColName && /cost|expense|تكلفة|مصروف|مصاريف/i.test(c.name))?.name ||
+    '';
+  const qtyColName =
+    (mapping.qtyCol && columns.some((c) => c.name === mapping.qtyCol) ? mapping.qtyCol : '') ||
+    numericCols.find((c) => /الكمية|كمية|qty|quantity|units/i.test(c.name))?.name ||
+    '';
+  const txColName =
+    columns.find((c) => /عدد\s*الفواتير|عدد\s*العمليات|orders|transactions/i.test(c.name))?.name || '';
+  const dateColName =
+    (mapping.dateCol && columns.some((c) => c.name === mapping.dateCol) ? mapping.dateCol : '') ||
+    columns.find((c) => c.type === 'date')?.name ||
+    '';
+  const cashierColName =
+    (mapping.salespersonCol && columns.some((c) => c.name === mapping.salespersonCol) ? mapping.salespersonCol : '') ||
+    columns.find((c) => /كاشير|الصيدلي|cashier|pharmacist|salesperson|employee/i.test(c.name))?.name ||
+    '';
+
+  const isRevUnitPrice =
+    mapping.revenueType === 'unit_price' ||
+    (mapping.revenueType === undefined && revColName ? isUnitPriceColumn(revColName) : false);
+  const isCostUnitCost =
+    mapping.costType === 'unit_cost' ||
+    (mapping.costType === undefined && costColName ? isUnitCostColumn(costColName) : false);
+
+  let rowTotalRev = 0;
+  let rowTotalCost = 0;
+  let rowTotalProfit = 0;
+  let rowTotalQty = 0;
+  let rowTotalTx = 0;
+
+  const dailySheetMap = new Map<string, { revenue: number; profit: number; orders: number }>();
+  const cashierSheetMap = new Map<
+    string,
+    { revenue: number; orders: number; byDay: Map<string, number> }
+  >();
+
+  for (const r of rows) {
+    const qty = qtyColName ? parseCleanNumber(r[qtyColName]) : 1;
+    const rawRev = revColName ? parseCleanNumber(r[revColName]) : 0;
+    const rev = isRevUnitPrice && qtyColName ? rawRev * qty : rawRev;
+
+    const hasCost = Boolean(costColName && r[costColName] !== null && r[costColName] !== undefined && r[costColName] !== '');
+    const rawCost = hasCost ? parseCleanNumber(r[costColName]) : 0;
+    const cost = hasCost ? (isCostUnitCost && qtyColName ? rawCost * qty : rawCost) : 0;
+
+    const hasProfit = Boolean(profitColName && r[profitColName] !== null && r[profitColName] !== undefined && r[profitColName] !== '');
+    const profit = hasProfit
+      ? parseCleanNumber(r[profitColName])
+      : hasCost
+      ? rev - cost
+      : rev * 0.25;
+
+    const tx = txColName ? Math.max(1, parseCleanNumber(r[txColName])) : 1;
+
+    rowTotalRev += rev;
+    rowTotalCost += hasCost ? cost : Math.max(0, rev - profit);
+    rowTotalProfit += profit;
+    if (qtyColName) rowTotalQty += qty;
+    rowTotalTx += tx;
+
+    let isoDate = '';
+    if (dateColName && r[dateColName] !== null && r[dateColName] !== undefined && r[dateColName] !== '') {
+      const parsed = parseDateValue(r[dateColName]);
+      if (parsed) {
+        const y = parsed.getFullYear();
+        const m = String(parsed.getMonth() + 1).padStart(2, '0');
+        const d = String(parsed.getDate()).padStart(2, '0');
+        isoDate = `${y}-${m}-${d}`;
+      }
+    }
+
+    if (isoDate) {
+      const prevD = dailySheetMap.get(isoDate) || { revenue: 0, profit: 0, orders: 0 };
+      prevD.revenue += rev;
+      prevD.profit += profit;
+      prevD.orders += tx;
+      dailySheetMap.set(isoDate, prevD);
+    }
+
+    if (cashierColName && r[cashierColName]) {
+      const cname = String(r[cashierColName]).trim();
+      if (cname) {
+        let ce = cashierSheetMap.get(cname);
+        if (!ce) {
+          ce = { revenue: 0, orders: 0, byDay: new Map() };
+          cashierSheetMap.set(cname, ce);
+        }
+        ce.revenue += rev;
+        ce.orders += tx;
+        if (isoDate) {
+          ce.byDay.set(isoDate, (ce.byDay.get(isoDate) || 0) + rev);
+        }
+      }
+    }
+  }
+
+  const branchTotals = liveSnapshot?.dailyBranchTotals?.filter((d) => d.date) || [];
+  const useLiveOrderTotals = Boolean(
+    liveSnapshot &&
+      branchTotals.length > 0 &&
+      (!revColName || /قيمة المبيعات|revenue/i.test(revColName))
+  );
+
+  let totalRevenue = Math.round(rowTotalRev * 100) / 100;
+  let totalOrders = txColName ? Math.round(rowTotalTx) : rows.length;
+  let dailySeries: { date: string; revenue: number; profit: number; orders: number }[] = [];
+
+  if (useLiveOrderTotals) {
+    const branchSumRev = branchTotals.reduce((s, d) => s + (Number(d.revenue) || 0), 0);
+    const branchSumOrders = branchTotals.reduce((s, d) => s + (Number(d.orders) || 0), 0);
+    if (branchSumRev > 0 || totalRevenue === 0) {
+      totalRevenue = Math.round((liveSnapshot?.salesSummary?.totalRevenue || branchSumRev) * 100) / 100;
+    }
+    if (branchSumOrders > 0) {
+      totalOrders = liveSnapshot?.salesSummary?.totalOrders || branchSumOrders;
+    }
+    dailySeries = [...branchTotals]
+      .sort((a, b) => a.date.localeCompare(b.date))
+      .map((d) => ({
+        date: d.date,
+        revenue: Math.round((Number(d.revenue) || 0) * 100) / 100,
+        profit: Math.round((dailySheetMap.get(d.date)?.profit ?? d.revenue * 0.25) * 100) / 100,
+        orders: Number(d.orders) || 0,
+      }));
+  } else {
+    dailySeries = Array.from(dailySheetMap.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([date, v]) => ({
+        date,
+        revenue: Math.round(v.revenue * 100) / 100,
+        profit: Math.round(v.profit * 100) / 100,
+        orders: Math.round(v.orders),
+      }));
+  }
+
+  const totalCost = Math.round(rowTotalCost * 100) / 100;
+  const totalProfit = Math.round(rowTotalProfit * 100) / 100;
+  const profitMarginPercent =
+    totalRevenue > 0 ? Math.round((totalProfit / totalRevenue) * 1000) / 10 : 0;
+  const avgOrderValue = totalOrders > 0 ? Math.round((totalRevenue / totalOrders) * 100) / 100 : 0;
+
+  const positiveDays = dailySeries.filter((d) => d.revenue > 0);
+  const activeSalesDays = positiveDays.length || dailySeries.length;
+  const dailyAvgRevenue =
+    activeSalesDays > 0 ? Math.round((totalRevenue / activeSalesDays) * 100) / 100 : 0;
+
+  const highestDay =
+    positiveDays.length > 0
+      ? positiveDays.reduce((best, d) => (d.revenue > best.revenue ? d : best), positiveDays[0])
+      : null;
+  const lowestDay =
+    positiveDays.length > 0
+      ? positiveDays.reduce((low, d) => (d.revenue < low.revenue ? d : low), positiveDays[0])
+      : null;
+
+  let growthPercent: number | null = null;
+  let profitGrowthPercent: number | null = null;
+  if (dailySeries.length >= 2) {
+    const mid = Math.floor(dailySeries.length / 2);
+    const firstHalf = dailySeries.slice(0, mid);
+    const secondHalf = dailySeries.slice(mid);
+    const revA = firstHalf.reduce((s, d) => s + d.revenue, 0);
+    const revB = secondHalf.reduce((s, d) => s + d.revenue, 0);
+    if (revA > 0) {
+      growthPercent = Math.round(((revB - revA) / revA) * 1000) / 10;
+    }
+    const profA = firstHalf.reduce((s, d) => s + d.profit, 0);
+    const profB = secondHalf.reduce((s, d) => s + d.profit, 0);
+    if (Math.abs(profA) > 0) {
+      profitGrowthPercent = Math.round(((profB - profA) / Math.abs(profA)) * 1000) / 10;
+    }
+  }
+
+  let cashierList: JulebCashierSaleSummary[] = [];
+  if (liveSnapshot?.cashierSales && liveSnapshot.cashierSales.length > 0) {
+    cashierList = [...liveSnapshot.cashierSales].sort((a, b) => b.revenue - a.revenue);
+  } else if (cashierSheetMap.size > 0) {
+    const sumCashierRev = Array.from(cashierSheetMap.values()).reduce(
+      (s, c) => s + Math.max(0, c.revenue),
+      0
+    );
+    cashierList = Array.from(cashierSheetMap.entries())
+      .map(([cashier, val]) => {
+        const dayEntries = Array.from(val.byDay.entries()).filter(([, rv]) => rv > 0);
+        const hi =
+          dayEntries.length > 0
+            ? dayEntries.reduce((b, cur) => (cur[1] > b[1] ? cur : b), dayEntries[0])
+            : null;
+        const lo =
+          dayEntries.length > 0
+            ? dayEntries.reduce((l, cur) => (cur[1] < l[1] ? cur : l), dayEntries[0])
+            : null;
+        const rev = Math.round(val.revenue * 100) / 100;
+        const orders = Math.round(val.orders);
+        const activeDays = dayEntries.length;
+        return {
+          cashier,
+          orders,
+          revenue: rev,
+          sharePercent: sumCashierRev > 0 ? Math.round((Math.max(0, rev) / sumCashierRev) * 1000) / 10 : 0,
+          avgOrderValue: orders > 0 ? Math.round((rev / orders) * 100) / 100 : 0,
+          activeDays,
+          dailyAvg: activeDays > 0 ? Math.round((rev / activeDays) * 100) / 100 : 0,
+          highestDayDate: hi ? hi[0] : null,
+          highestDayRevenue: hi ? Math.round(hi[1] * 100) / 100 : 0,
+          lowestDayDate: lo ? lo[0] : null,
+          lowestDayRevenue: lo ? Math.round(lo[1] * 100) / 100 : 0,
+        };
+      })
+      .sort((a, b) => b.revenue - a.revenue);
+  }
+
+  const paymentMethods = liveSnapshot?.paymentMethodTotals ? [...liveSnapshot.paymentMethodTotals] : [];
+  const totalPay = paymentMethods.reduce((s, m) => s + Math.max(0, m.total), 0);
+  const cashTotal =
+    liveSnapshot?.salesSummary?.cashTotal ??
+    Math.round(paymentMethods.filter((m) => m.isCash).reduce((s, m) => s + m.total, 0) * 100) / 100;
+  const nonCashTotal =
+    liveSnapshot?.salesSummary?.nonCashTotal ??
+    Math.round(Math.max(0, totalPay - cashTotal) * 100) / 100;
+  const cashSharePercent =
+    liveSnapshot?.salesSummary?.cashSharePercent ??
+    (totalPay > 0 ? Math.round((cashTotal / totalPay) * 1000) / 10 : 0);
+
+  return {
+    totalRevenue,
+    totalCost,
+    totalProfit,
+    profitMarginPercent,
+    totalOrders,
+    avgOrderValue,
+    totalSoldQty: Math.round(rowTotalQty * 100) / 100,
+    activeSalesDays,
+    dailyAvgRevenue,
+    highestDay: highestDay ? { date: highestDay.date, revenue: highestDay.revenue, orders: highestDay.orders } : null,
+    lowestDay: lowestDay ? { date: lowestDay.date, revenue: lowestDay.revenue, orders: lowestDay.orders } : null,
+    minOrderValue: liveSnapshot?.salesSummary?.minOrderValue ?? null,
+    maxOrderValue: liveSnapshot?.salesSummary?.maxOrderValue ?? null,
+    growthPercent,
+    profitGrowthPercent,
+    cashierList,
+    paymentMethods,
+    cashTotal,
+    nonCashTotal,
+    cashSharePercent,
+    dailySeries,
+    source: useLiveOrderTotals ? 'juleb_orders' : 'sheet_rows',
+  };
+};
+
 export const computeKpiMetrics = (
   sheet: SheetData,
   lang: 'ar' | 'en',
-  salesMapping?: SalesColumnMapping
+  salesMapping?: SalesColumnMapping,
+  liveSnapshot?: BranchAnalyticsSnapshot | null
 ): KpiMetric[] => {
   const isAr = lang === 'ar';
   const { rows, columns } = sheet;
 
   if (!rows || rows.length === 0) return [];
 
+  const summary = computeSalesExecutiveSummary(sheet, salesMapping, liveSnapshot);
   const numericCols = columns.filter((c) => c.type === 'number');
-
-  // Look for revenue/sales column (prioritize user mapping if provided)
-  const revenueCol =
-    (salesMapping?.revenueCol ? columns.find((c) => c.name === salesMapping.revenueCol) : undefined) ||
-    numericCols.find((c) => {
-      const name = c.name.toLowerCase();
-      return (
-        name.includes('revenue') ||
-        name.includes('sales') ||
-        name.includes('مبيعات') ||
-        name.includes('إيراد') ||
-        name.includes('ايراد') ||
-        name.includes('مبلغ') ||
-        name.includes('المبلغ') ||
-        name.includes('budget') ||
-        name.includes('ميزانية')
-      );
-    }) ||
-    numericCols[0];
-
-  // Look for profit/margin column
-  const profitCol =
-    (salesMapping?.profitCol ? columns.find((c) => c.name === salesMapping.profitCol) : undefined) ||
-    numericCols.find((c) => {
-      const name = c.name.toLowerCase();
-      return (
-        (name.includes('profit') ||
-          name.includes('ربح') ||
-          name.includes('أرباح') ||
-          name.includes('ارباح') ||
-          name.includes('صافي')) &&
-        c !== revenueCol
-      );
-    });
-
-  // Look for cost/expense column
-  const costCol =
-    (salesMapping?.costCol ? columns.find((c) => c.name === salesMapping.costCol) : undefined) ||
-    numericCols.find((c) => {
-      const name = c.name.toLowerCase();
-      return (
-        (name.includes('cost') ||
-          name.includes('expense') ||
-          name.includes('تكلفة') ||
-          name.includes('مصروف') ||
-          name.includes('مصاريف') ||
-          name.includes('إنفاق')) &&
-        c !== revenueCol &&
-        c !== profitCol
-      );
-    });
-
-  // Look for completion/progress column
-  const progressCol = numericCols.find((c) => {
-    const name = c.name.toLowerCase();
-    return (
-      name.includes('progress') ||
-      name.includes('completion') ||
-      name.includes('إنجاز') ||
-      name.includes('انجاز') ||
-      name.includes('%') ||
-      name.includes('نسبة')
-    );
-  });
+  const revColName = salesMapping?.revenueCol || numericCols[0]?.name || (isAr ? 'المبيعات' : 'Sales');
+  const sparkRev =
+    summary.dailySeries.length > 1
+      ? summary.dailySeries.slice(-10).map((d) => d.revenue)
+      : rows.slice(0, 10).map((r) => parseCleanNumber(r[revColName]));
+  const sparkProfit =
+    summary.dailySeries.length > 1
+      ? summary.dailySeries.slice(-10).map((d) => d.profit)
+      : undefined;
 
   const kpis: KpiMetric[] = [];
 
-  const isRevUnitPrice =
-    salesMapping?.revenueType === 'unit_price' ||
-    (salesMapping?.revenueType === undefined && revenueCol ? isUnitPriceColumn(revenueCol.name) : false);
-
-  const isCostUnitCost =
-    salesMapping?.costType === 'unit_cost' ||
-    (salesMapping?.costType === undefined && costCol ? isUnitCostColumn(costCol.name) : false);
-
-  let calculatedRevenue = revenueCol?.sum ?? 0;
-  if (revenueCol && isRevUnitPrice) {
-    calculatedRevenue = rows.reduce((acc, row) => {
-      const q = salesMapping?.qtyCol ? parseCleanNumber(row[salesMapping.qtyCol]) : 1;
-      return acc + parseCleanNumber(row[revenueCol.name]) * q;
-    }, 0);
-  }
-
-  let calculatedCost = costCol?.sum ?? 0;
-  if (costCol && isCostUnitCost) {
-    calculatedCost = rows.reduce((acc, row) => {
-      const q = salesMapping?.qtyCol ? parseCleanNumber(row[salesMapping.qtyCol]) : 1;
-      return acc + parseCleanNumber(row[costCol.name]) * q;
-    }, 0);
-  }
-
-  const hasExplicitProfit = Boolean(profitCol && profitCol.sum !== undefined);
-  const calculatedProfit = hasExplicitProfit
-    ? (profitCol?.sum ?? 0)
-    : costCol && calculatedRevenue > 0
-    ? calculatedRevenue - calculatedCost
-    : calculatedRevenue * 0.25;
-
-  // 1. Primary Volume / Revenue KPI
-  if (revenueCol && (revenueCol.sum !== undefined || calculatedRevenue > 0)) {
-    kpis.push({
-      id: 'revenue',
-      title: isAr
-        ? isRevUnitPrice
-          ? `إجمالي المبيعات (سعر الحبة × الكمية)`
-          : `إجمالي ${revenueCol.name}`
-        : `Total ${revenueCol.name}`,
-      titleEn: `Total ${revenueCol.name}`,
-      value: calculatedRevenue,
-      formattedValue: formatCurrency(calculatedRevenue, isAr),
-      changePercent: 12.4,
-      trend: 'up',
-      color: 'emerald',
-      icon: 'TrendingUp',
-      subtitle: isAr
-        ? `متوسط المعاملة: ${formatCurrency(rows.length > 0 ? calculatedRevenue / rows.length : 0, isAr)}`
-        : `Avg: ${formatCurrency(rows.length > 0 ? calculatedRevenue / rows.length : 0, isAr)}`,
-      sparkline: rows.slice(0, 8).map((r) => {
-        const q = isRevUnitPrice && salesMapping?.qtyCol ? parseCleanNumber(r[salesMapping.qtyCol]) : 1;
-        return (Number(r[revenueCol.name]) || 0) * (isRevUnitPrice ? q : 1);
-      }),
-    });
-  }
-
-  // 2. Profit or Secondary Metric KPI
-  if (hasExplicitProfit || (costCol && (costCol.sum !== undefined || calculatedCost > 0))) {
-    const margin = calculatedRevenue > 0 ? ((calculatedProfit / calculatedRevenue) * 100).toFixed(1) : undefined;
-    kpis.push({
-      id: 'profit',
-      title: isAr
-        ? hasExplicitProfit
-          ? `صافي ${profitCol?.name}`
-          : 'صافي الأرباح المحققة'
-        : `Net Profit`,
-      titleEn: `Net Profit`,
-      value: calculatedProfit,
-      formattedValue: formatCurrency(calculatedProfit, isAr),
-      changePercent: 8.7,
-      trend: 'up',
-      color: 'blue',
-      icon: 'DollarSign',
-      subtitle: margin ? (isAr ? `هامش ربح تقريبي: ${margin}%` : `Approx margin: ${margin}%`) : undefined,
-      sparkline: rows.slice(0, 8).map((r) => {
-        const q = salesMapping?.qtyCol ? parseCleanNumber(r[salesMapping.qtyCol]) : 1;
-        const rev = (Number(r[revenueCol?.name || '']) || 0) * (isRevUnitPrice ? q : 1);
-        const cost = (Number(r[costCol?.name || '']) || 0) * (isCostUnitCost ? q : 1);
-        return profitCol ? Number(r[profitCol.name]) || 0 : rev - cost;
-      }),
-    });
-  } else if (costCol && costCol.sum !== undefined) {
-    kpis.push({
-      id: 'cost',
-      title: isAr
-        ? isCostUnitCost
-          ? `إجمالي التكلفة (سعر التكلفة × الكمية)`
-          : `إجمالي ${costCol.name}`
-        : `Total ${costCol.name}`,
-      titleEn: `Total ${costCol.name}`,
-      value: calculatedCost,
-      formattedValue: formatCurrency(calculatedCost, isAr),
-      changePercent: -4.2,
-      trend: 'down',
-      color: 'amber',
-      icon: 'Receipt',
-      subtitle: isAr ? `تحت السيطرة والموازنة` : `Within allocated budget`,
-      sparkline: rows.slice(0, 8).map((r) => {
-        const q = isCostUnitCost && salesMapping?.qtyCol ? parseCleanNumber(r[salesMapping.qtyCol]) : 1;
-        return (Number(r[costCol.name]) || 0) * (isCostUnitCost ? q : 1);
-      }),
-    });
-  }
-
-  // 3. Transactions / Row count KPI
+  // 1. Total Revenue + real chronological growth
   kpis.push({
-    id: 'count',
-    title: isAr ? 'إجمالي السجلات / العمليات' : 'Total Records / Transactions',
-    titleEn: 'Total Records / Transactions',
-    value: rows.length,
-    formattedValue: rows.length.toLocaleString(),
-    changePercent: 15.0,
-    trend: 'up',
-    color: 'indigo',
-    icon: 'Layers',
-    subtitle: isAr ? `${columns.length} أعمدة محللة` : `${columns.length} analyzed columns`,
+    id: 'revenue',
+    title: isAr ? 'إجمالي المبيعات' : 'Total Revenue',
+    titleEn: 'Total Revenue',
+    value: summary.totalRevenue,
+    formattedValue: formatCurrency(summary.totalRevenue, isAr),
+    changePercent: summary.growthPercent !== null ? summary.growthPercent : undefined,
+    trend:
+      summary.growthPercent !== null
+        ? summary.growthPercent > 0
+          ? 'up'
+          : summary.growthPercent < 0
+          ? 'down'
+          : 'neutral'
+        : undefined,
+    color: 'emerald',
+    icon: 'TrendingUp',
+    subtitle:
+      summary.activeSalesDays > 0
+        ? isAr
+          ? `المتوسط اليومي: ${formatCurrency(summary.dailyAvgRevenue, isAr)} (${summary.activeSalesDays} يوم)`
+          : `Daily avg: ${formatCurrency(summary.dailyAvgRevenue, isAr)} (${summary.activeSalesDays}d)`
+        : isAr
+        ? `متوسط العملية: ${formatCurrency(summary.avgOrderValue, isAr)}`
+        : `Avg order: ${formatCurrency(summary.avgOrderValue, isAr)}`,
+    sparkline: sparkRev,
   });
 
-  // 4. Progress / Performance KPI
-  if (progressCol && progressCol.avg !== undefined) {
-    const avgProgress = Math.min(100, Math.round(progressCol.avg));
+  // 2. Net Profit + Margin
+  kpis.push({
+    id: 'profit',
+    title: isAr ? 'صافي الربح المحقق' : 'Net Profit',
+    titleEn: 'Net Profit',
+    value: summary.totalProfit,
+    formattedValue: formatCurrency(summary.totalProfit, isAr),
+    changePercent: summary.profitGrowthPercent !== null ? summary.profitGrowthPercent : undefined,
+    trend:
+      summary.profitGrowthPercent !== null
+        ? summary.profitGrowthPercent > 0
+          ? 'up'
+          : summary.profitGrowthPercent < 0
+          ? 'down'
+          : 'neutral'
+        : undefined,
+    color: 'blue',
+    icon: 'DollarSign',
+    subtitle: isAr
+      ? `هامش الربح: ${summary.profitMarginPercent.toFixed(1)}% | التكلفة: ${formatCurrency(summary.totalCost, isAr)}`
+      : `Margin: ${summary.profitMarginPercent.toFixed(1)}% | Cost: ${formatCurrency(summary.totalCost, isAr)}`,
+    sparkline: sparkProfit,
+  });
+
+  // 3. Orders Count & Average Basket
+  kpis.push({
+    id: 'orders',
+    title:
+      summary.source === 'juleb_orders'
+        ? isAr
+          ? 'عدد الفواتير ومتوسط السلة'
+          : 'POS Orders & Avg Basket'
+        : isAr
+        ? 'عدد العمليات ومتوسط الفاتورة'
+        : 'Transactions & Avg Basket',
+    titleEn: 'Orders & Avg Basket',
+    value: summary.totalOrders,
+    formattedValue: formatNumber(summary.totalOrders, 0),
+    color: 'indigo',
+    icon: 'Layers',
+    subtitle: isAr
+      ? `متوسط الفاتورة: ${formatCurrency(summary.avgOrderValue, isAr)}${
+          summary.totalSoldQty > 0 ? ` | الوحدات: ${formatNumber(summary.totalSoldQty, 0)}` : ''
+        }`
+      : `Avg basket: ${formatCurrency(summary.avgOrderValue, isAr)}${
+          summary.totalSoldQty > 0 ? ` | Units: ${formatNumber(summary.totalSoldQty, 0)}` : ''
+        }`,
+  });
+
+  // 4. Peak & Lowest Sales Day (or Cash / Max-Min Fallback)
+  if (summary.highestDay) {
+    const peak = summary.highestDay;
+    const low = summary.lowestDay;
     kpis.push({
-      id: 'progress',
-      title: isAr ? `متوسط ${progressCol.name}` : `Avg ${progressCol.name}`,
-      titleEn: `Avg ${progressCol.name}`,
-      value: avgProgress,
-      formattedValue: `${avgProgress}%`,
-      changePercent: avgProgress >= 70 ? 5.3 : -2.1,
-      trend: avgProgress >= 70 ? 'up' : 'down',
-      color: avgProgress >= 70 ? 'purple' : 'rose',
-      icon: 'CheckCircle2',
-      subtitle: avgProgress >= 80 ? (isAr ? 'أداء متقدم وممتاز' : 'Excellent performance') : (isAr ? 'قيد المتابعة والتحسين' : 'Needs attention'),
+      id: 'peak_trough_day',
+      title: isAr ? 'أعلى وأدنى يوم بيع' : 'Peak & Lowest Sales Day',
+      titleEn: 'Peak & Lowest Sales Day',
+      value: peak.revenue,
+      formattedValue: formatCurrency(peak.revenue, isAr),
+      color: 'purple',
+      icon: 'BarChart2',
+      subtitle: low
+        ? isAr
+          ? `أعلى: ${peak.date} | أدنى: ${formatCurrency(low.revenue, isAr)} (${low.date})`
+          : `High: ${peak.date} | Low: ${formatCurrency(low.revenue, isAr)} (${low.date})`
+        : peak.date,
     });
   } else {
-    const secondNum = numericCols.find((c) => c !== revenueCol && c !== profitCol && c !== costCol);
-    if (secondNum && secondNum.avg !== undefined) {
-      kpis.push({
-        id: 'avg_metric',
-        title: isAr ? `متوسط ${secondNum.name}` : `Avg ${secondNum.name}`,
-        titleEn: `Avg ${secondNum.name}`,
-        value: secondNum.avg,
-        formattedValue: formatCurrency(secondNum.avg, isAr),
-        changePercent: 3.5,
-        trend: 'up',
-        color: 'purple',
-        icon: 'BarChart2',
-        subtitle: isAr ? `الأعلى: ${formatCurrency(secondNum.max || 0, isAr)}` : `Max: ${formatCurrency(secondNum.max || 0, isAr)}`,
-      });
-    }
+    const revValues = rows.map((r) => parseCleanNumber(r[revColName])).filter((v) => v > 0);
+    const maxRow = revValues.length ? Math.max(...revValues) : 0;
+    const minRow = revValues.length ? Math.min(...revValues) : 0;
+    kpis.push({
+      id: 'peak_trough_tx',
+      title: isAr ? 'أعلى وأدنى قيمة عملية' : 'Max & Min Transaction',
+      titleEn: 'Max & Min Transaction',
+      value: maxRow,
+      formattedValue: formatCurrency(maxRow, isAr),
+      color: 'purple',
+      icon: 'BarChart2',
+      subtitle: isAr
+        ? `الأدنى: ${formatCurrency(minRow, isAr)} | إجمالي السجلات: ${rows.length}`
+        : `Min: ${formatCurrency(minRow, isAr)} | Rows: ${rows.length}`,
+    });
   }
 
   return kpis;
@@ -1463,8 +1681,8 @@ export const autoDetectSalesMapping = (columns: ColumnInfo[]): SalesColumnMappin
 
   const salespersonCol = findCol(
     [
-      'مدير الحساب', 'المندوب', 'مندوب المبيعات', 'البائع', 'مدير المشروع', 'المسؤول', 'الموظف',
-      'salesperson', 'account manager', 'rep', 'sales rep', 'agent', 'manager'
+      'الكاشير / الصيدلي', 'الكاشير', 'كاشير', 'الصيدلي', 'مدير الحساب', 'المندوب', 'مندوب المبيعات', 'البائع', 'مدير المشروع', 'المسؤول', 'الموظف',
+      'cashier', 'pharmacist', 'employee', 'salesperson', 'account manager', 'rep', 'sales rep', 'agent', 'manager'
     ],
     'string',
     [categoryCol, regionCol, clientCol]

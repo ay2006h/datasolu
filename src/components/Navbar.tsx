@@ -63,10 +63,10 @@ export const Navbar: React.FC<NavbarProps> = ({
   };
 
   const salesNavItems = [
-    { id: 'dashboard', label: isAr ? 'لوحة المبيعات' : 'Dashboard' },
-    { id: 'swot', label: isAr ? 'القوة والضعف' : 'SWOT' },
-    { id: 'charts', label: t.nav.charts },
-    { id: 'periods', label: t.nav.periodComparison },
+    { id: 'dashboard', label: isAr ? 'لوحة المبيعات' : 'Sales Overview' },
+    { id: 'cashiers', label: isAr ? 'الكاشير وطرق الدفع' : 'Cashiers & Payments' },
+    { id: 'periods', label: isAr ? 'الأيام والفترات والرسوم' : 'Daily, Periods & Charts' },
+    { id: 'swot', label: isAr ? 'القوة والضعف والتوجيهات' : 'SWOT & Guidance' },
     { id: 'builder', label: t.nav.builder },
     { id: 'pivot', label: t.nav.pivot },
     { id: 'table', label: t.nav.dataViewer },

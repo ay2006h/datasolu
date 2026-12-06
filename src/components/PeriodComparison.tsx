@@ -1,7 +1,19 @@
-import React, { useState, useMemo } from 'react';
-import { SheetData, TimeGranularity } from '../types';
+import React, { useState, useMemo, useEffect } from 'react';
+import {
+  BranchAnalyticsSnapshot,
+  SalesColumnMapping,
+  SheetData,
+  TimeComparisonPeriod,
+  TimeGranularity,
+} from '../types';
 import { useI18n } from '../locales/i18nContext';
-import { aggregateTimeSeries, formatCurrency } from '../utils/analyticsEngine';
+import {
+  aggregateTimeSeries,
+  formatCurrency,
+  formatNumber,
+  isMonetaryMetricName,
+} from '../utils/analyticsEngine';
+import { parseDateValue } from '../utils/excelParser';
 import { usePagination } from '../hooks/usePagination';
 import { Pagination } from './ui/Pagination';
 import { Bar } from 'react-chartjs-2';
@@ -18,9 +30,15 @@ import {
 
 interface PeriodComparisonProps {
   sheet: SheetData;
+  mapping?: SalesColumnMapping;
+  liveSnapshot?: BranchAnalyticsSnapshot | null;
 }
 
-export const PeriodComparison: React.FC<PeriodComparisonProps> = ({ sheet }) => {
+export const PeriodComparison: React.FC<PeriodComparisonProps> = ({
+  sheet,
+  mapping,
+  liveSnapshot,
+}) => {
   const { t, language, theme } = useI18n();
   const isAr = language === 'ar';
   const isDark = theme === 'dark';
@@ -30,6 +48,7 @@ export const PeriodComparison: React.FC<PeriodComparisonProps> = ({ sheet }) => 
   const numericCols = columns.filter((c) => c.type === 'number');
 
   const primaryDateCol =
+    (mapping?.dateCol && columns.some((c) => c.name === mapping.dateCol) ? mapping.dateCol : '') ||
     dateCols.find((c) => {
       const n = c.name.toLowerCase();
       return n.includes('date') || n.includes('تاريخ') || n.includes('التاريخ');
@@ -38,17 +57,145 @@ export const PeriodComparison: React.FC<PeriodComparisonProps> = ({ sheet }) => 
     columns.find((c) => c.name.toLowerCase().includes('date') || c.name.toLowerCase().includes('تاريخ'))?.name ||
     '';
 
+  const primaryMetricCol =
+    (mapping?.revenueCol && columns.some((c) => c.name === mapping.revenueCol)
+      ? mapping.revenueCol
+      : '') ||
+    numericCols.find((c) => /revenue|sales|مبيعات|إيراد|ايراد|مبلغ/i.test(c.name))?.name ||
+    numericCols[0]?.name ||
+    '';
+
+  const suggestedGranularity = useMemo<TimeGranularity>(() => {
+    const col = primaryDateCol;
+    if (!col) return 'month';
+    let minMs = Infinity;
+    let maxMs = -Infinity;
+    for (const r of rows) {
+      const d = parseDateValue(r[col]);
+      if (d) {
+        const ms = d.getTime();
+        if (ms < minMs) minMs = ms;
+        if (ms > maxMs) maxMs = ms;
+      }
+    }
+    if (isFinite(minMs) && isFinite(maxMs)) {
+      const spanDays = (maxMs - minMs) / 86400000;
+      if (spanDays <= 120) return 'day';
+    }
+    return 'month';
+  }, [rows, primaryDateCol]);
+
   const [selectedDateCol, setSelectedDateCol] = useState<string>(primaryDateCol);
-  const [selectedMetric, setSelectedMetric] = useState<string>(numericCols[0]?.name || '');
-  const [granularity, setGranularity] = useState<TimeGranularity>('month');
+  const [selectedMetric, setSelectedMetric] = useState<string>(primaryMetricCol);
+  const [granularity, setGranularity] = useState<TimeGranularity>(suggestedGranularity);
+
+  useEffect(() => {
+    setSelectedDateCol(primaryDateCol);
+    setSelectedMetric(primaryMetricCol);
+    setGranularity(suggestedGranularity);
+  }, [sheet, primaryDateCol, primaryMetricCol, suggestedGranularity]);
 
   const activeDate = selectedDateCol || primaryDateCol;
-  const activeMetric = selectedMetric || numericCols[0]?.name || '';
+  const activeMetric = selectedMetric || primaryMetricCol;
+  const isMonetary = isMonetaryMetricName(activeMetric);
+  const fmtMetric = (v: number) => (isMonetary ? formatCurrency(v, isAr) : formatNumber(v));
+
+  const usingLiveBranchOrders = Boolean(
+    liveSnapshot?.dailyBranchTotals?.length &&
+      (!mapping?.revenueCol || activeMetric === mapping.revenueCol)
+  );
 
   const timeResult = useMemo(() => {
+    if (usingLiveBranchOrders && liveSnapshot?.dailyBranchTotals?.length) {
+      const buckets: Record<
+        string,
+        { label: string; sortKey: number; revenues: number[]; orders: number[] }
+      > = {};
+      liveSnapshot.dailyBranchTotals.forEach((d) => {
+        const dt = new Date(`${d.date}T12:00:00`);
+        if (isNaN(dt.getTime())) return;
+        const yr = dt.getFullYear();
+        const mo = dt.getMonth() + 1;
+        const dy = dt.getDate();
+        let key = d.date;
+        let label = d.date;
+        let sortKey = dt.getTime();
+        if (granularity === 'month') {
+          key = `${yr}-${String(mo).padStart(2, '0')}`;
+          label = key;
+          sortKey = yr * 100 + mo;
+        } else if (granularity === 'quarter') {
+          const q = Math.ceil(mo / 3);
+          key = `${yr}-Q${q}`;
+          label = key;
+          sortKey = yr * 10 + q;
+        } else if (granularity === 'year') {
+          key = `${yr}`;
+          label = key;
+          sortKey = yr;
+        }
+        if (!buckets[key]) {
+          buckets[key] = { label, sortKey, revenues: [], orders: [] };
+        }
+        buckets[key].revenues.push(Number(d.revenue) || 0);
+        buckets[key].orders.push(Number(d.orders) || 0);
+      });
+
+      const sorted = Object.values(buckets).sort((a, b) => a.sortKey - b.sortKey);
+      const labels: string[] = [];
+      const values: number[] = [];
+      const periods: TimeComparisonPeriod[] = [];
+      let highestPeriod: { label: string; value: number } | undefined;
+      let lowestPeriod: { label: string; value: number } | undefined;
+
+      sorted.forEach((item, index) => {
+        const sumRev = Math.round(item.revenues.reduce((s, v) => s + v, 0) * 100) / 100;
+        const sumOrders = item.orders.reduce((s, v) => s + v, 0);
+        labels.push(item.label);
+        values.push(sumRev);
+        let growthPercent: number | undefined;
+        if (index > 0 && values[index - 1] > 0) {
+          growthPercent = Math.round(((sumRev - values[index - 1]) / values[index - 1]) * 1000) / 10;
+        }
+        if (!highestPeriod || sumRev > highestPeriod.value) {
+          highestPeriod = { label: item.label, value: sumRev };
+        }
+        if (sumRev > 0 && (!lowestPeriod || sumRev < lowestPeriod.value)) {
+          lowestPeriod = { label: item.label, value: sumRev };
+        }
+        periods.push({
+          periodLabel: item.label,
+          totalValue: sumRev,
+          avgValue: sumOrders > 0 ? Math.round((sumRev / sumOrders) * 100) / 100 : 0,
+          count: sumOrders,
+          growthPercent,
+        });
+      });
+
+      const total = values.reduce((a, b) => a + b, 0);
+      const avg = values.length > 0 ? total / values.length : 0;
+      const growthTotal =
+        values.length > 1 && values[0] > 0
+          ? Math.round(((values[values.length - 1] - values[0]) / values[0]) * 1000) / 10
+          : 0;
+
+      return {
+        labels,
+        values,
+        periods,
+        summary: {
+          total: Math.round(total * 100) / 100,
+          avg: Math.round(avg * 100) / 100,
+          highestPeriod,
+          lowestPeriod,
+          growthTotal,
+        },
+      };
+    }
+
     if (!activeDate || !activeMetric) return null;
     return aggregateTimeSeries(rows, activeDate, activeMetric, granularity, 'sum', language);
-  }, [rows, activeDate, activeMetric, granularity, language]);
+  }, [rows, activeDate, activeMetric, granularity, language, usingLiveBranchOrders, liveSnapshot]);
 
   const pg = usePagination(timeResult?.periods || [], 10);
 
@@ -99,7 +246,7 @@ export const PeriodComparison: React.FC<PeriodComparisonProps> = ({ sheet }) => 
           label: (context: any) => {
             const idx = context.dataIndex;
             const period = periods[idx];
-            const valStr = `${context.dataset.label}: ${formatCurrency(context.raw, isAr)}`;
+            const valStr = `${context.dataset.label}: ${fmtMetric(context.raw)}`;
             const growthStr =
               period?.growthPercent !== undefined
                 ? ` (${period.growthPercent >= 0 ? '+' : ''}${period.growthPercent}%)`
@@ -215,7 +362,7 @@ export const PeriodComparison: React.FC<PeriodComparisonProps> = ({ sheet }) => 
               </div>
             </div>
             <span className="text-xs sm:text-sm font-black text-emerald-600 dark:text-emerald-400">
-              {formatCurrency(summary.highestPeriod.value, isAr)}
+              {fmtMetric(summary.highestPeriod.value)}
             </span>
           </div>
         )}
@@ -236,7 +383,7 @@ export const PeriodComparison: React.FC<PeriodComparisonProps> = ({ sheet }) => 
               </div>
             </div>
             <span className="text-xs sm:text-sm font-black text-amber-600 dark:text-amber-400">
-              {formatCurrency(summary.lowestPeriod.value, isAr)}
+              {fmtMetric(summary.lowestPeriod.value)}
             </span>
           </div>
         )}
@@ -270,8 +417,8 @@ export const PeriodComparison: React.FC<PeriodComparisonProps> = ({ sheet }) => 
             <tr>
               <th className="p-3 text-start sticky start-0 bg-slate-100 dark:bg-slate-900 z-10">{isAr ? 'الفترة' : 'Period'}</th>
               <th className="p-3 text-center">{t.time.periodTotal} ({activeMetric})</th>
-              <th className="p-3 text-center">{t.time.periodAvg}</th>
-              <th className="p-3 text-center">{t.time.transactionsCount}</th>
+              <th className="p-3 text-center">{usingLiveBranchOrders ? (isAr ? 'متوسط الفاتورة' : 'Avg Basket') : t.time.periodAvg}</th>
+              <th className="p-3 text-center">{usingLiveBranchOrders ? (isAr ? 'عدد الفواتير' : 'Orders') : t.time.transactionsCount}</th>
               <th className="p-3 text-center">{t.time.growthRate}</th>
             </tr>
           </thead>
@@ -282,10 +429,10 @@ export const PeriodComparison: React.FC<PeriodComparisonProps> = ({ sheet }) => 
                   {p.periodLabel}
                 </td>
                 <td className="p-3 text-center font-mono font-bold text-brand-600 dark:text-brand-400">
-                  {formatCurrency(p.totalValue, isAr)}
+                  {fmtMetric(p.totalValue)}
                 </td>
                 <td className="p-3 text-center font-mono">
-                  {formatCurrency(p.avgValue, isAr)}
+                  {fmtMetric(p.avgValue)}
                 </td>
                 <td className="p-3 text-center font-mono">
                   {p.count}
