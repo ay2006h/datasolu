@@ -1,0 +1,582 @@
+import {
+  BranchAnalyticsSnapshot,
+  ItemMovementCardData,
+  Language,
+  ProductAnalyticsItem,
+  SheetData,
+  UnifiedServerStatus,
+  UnifiedServerUpdateInfo,
+  WorkbookData,
+} from '../types';
+import { analyzeColumns } from './excelParser';
+
+export const EXPECTED_SERVER_VERSION = '3.4.0';
+export const EXPECTED_EXTENSION_VERSION = '2.4.0';
+
+const LOCAL_SYNC_ENDPOINTS = ['http://127.0.0.1:8080', 'http://localhost:8080'];
+const LOCAL_PRINT_ENDPOINTS = ['http://127.0.0.1:9123', 'http://localhost:9123'];
+const MANIFEST_URLS = [
+  './downloads/server_version.json',
+  'https://deposit-rust-three.vercel.app/downloads/server_version.json',
+  'https://label.ahesolu.com/downloads/server_version.json',
+];
+
+let lastDiscoveredSyncBase = LOCAL_SYNC_ENDPOINTS[0];
+
+export function compareSemver(a: string | null | undefined, b: string | null | undefined): number {
+  const pa = String(a || '0')
+    .replace(/[^0-9.]/g, '')
+    .split('.');
+  const pb = String(b || '0')
+    .replace(/[^0-9.]/g, '')
+    .split('.');
+  for (let i = 0; i < 3; i++) {
+    const va = parseInt(pa[i] || '0', 10) || 0;
+    const vb = parseInt(pb[i] || '0', 10) || 0;
+    if (va > vb) return 1;
+    if (va < vb) return -1;
+  }
+  return 0;
+}
+
+async function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutMs = 2500): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal, cache: 'no-store' });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function getInstalledExtensionVersionFromDom(): string | null {
+  if (typeof document === 'undefined' || !document.documentElement) return null;
+  return document.documentElement.dataset.datasoluExtVersion || null;
+}
+
+export function sendExtensionMessage<T = any>(
+  type: string,
+  payload: Record<string, any> = {},
+  timeoutMs = 15000
+): Promise<T | null> {
+  if (typeof window === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const requestId = `ds_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+    let done = false;
+
+    const cleanup = () => {
+      window.removeEventListener('message', onMessage);
+      clearTimeout(timer);
+    };
+
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== window || !event.data) return;
+      if (event.data.source === 'datasolu-ext' && event.data.requestId === requestId) {
+        done = true;
+        cleanup();
+        resolve((event.data.response as T) ?? null);
+      }
+    };
+
+    const timer = setTimeout(() => {
+      if (!done) {
+        done = true;
+        cleanup();
+        resolve(null);
+      }
+    }, timeoutMs);
+
+    window.addEventListener('message', onMessage);
+    try {
+      window.postMessage({ source: 'datasolu-app', requestId, type, payload }, '*');
+    } catch {
+      cleanup();
+      resolve(null);
+    }
+  });
+}
+
+export async function pingExtension(): Promise<{ ready: boolean; version: string | null }> {
+  const domVer = getInstalledExtensionVersionFromDom();
+  const res = await sendExtensionMessage<{ ok?: boolean; version?: string }>('DATASOLU_EXT_PING', {}, 1200);
+  if (res && res.ok) {
+    return { ready: true, version: res.version || domVer || EXPECTED_EXTENSION_VERSION };
+  }
+  return { ready: Boolean(domVer), version: domVer };
+}
+
+export async function checkUnifiedServerStatusAndUpdate(
+  _force = false
+): Promise<{ status: UnifiedServerStatus; update: UnifiedServerUpdateInfo }> {
+  const now = Date.now();
+  const orderedSync = [
+    lastDiscoveredSyncBase,
+    ...LOCAL_SYNC_ENDPOINTS.filter((u) => u !== lastDiscoveredSyncBase),
+  ];
+
+  let syncOnline = false;
+  let runningVersion: string | null = null;
+  let isUnified = false;
+  let analyticsBridge = false;
+  let printerName = '';
+
+  for (const base of orderedSync) {
+    try {
+      const res = await fetchWithTimeout(`${base}/api/ping`, {}, 1800);
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.ok) {
+          syncOnline = true;
+          lastDiscoveredSyncBase = base;
+          runningVersion = String(data.version || '1.0.0');
+          isUnified = Boolean(
+            data.unified ||
+              data.serverId === 'pharmacy-unified-server' ||
+              compareSemver(runningVersion, '3.2.0') >= 0
+          );
+          analyticsBridge = Boolean(data.analyticsBridge || compareSemver(runningVersion, '3.4.0') >= 0);
+          printerName = String(data.printer || '');
+          break;
+        }
+      }
+    } catch {
+      // try next
+    }
+  }
+
+  let printOnline = false;
+  for (const pBase of LOCAL_PRINT_ENDPOINTS) {
+    try {
+      const stRes = await fetchWithTimeout(`${pBase}/status`, {}, 1400);
+      if (stRes.ok) {
+        const stJson = await stRes.json();
+        if (stJson && stJson.status === 'online') {
+          printOnline = true;
+          if (!printerName && stJson.config && stJson.config.printer) {
+            printerName = String(stJson.config.printer);
+          }
+          if (runningVersion === null) {
+            runningVersion = String(stJson.version || (stJson.config && stJson.config.version) || '3.0.0');
+            isUnified = Boolean(stJson.unified || stJson.serverId === 'pharmacy-unified-server');
+          }
+          break;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const extPing = await pingExtension();
+
+  let latestVersion = EXPECTED_SERVER_VERSION;
+  let latestExtensionVersion = EXPECTED_EXTENSION_VERSION;
+  let downloadUrl = './downloads/Pharmacy_Local_Server.bat';
+  let extensionDownloadUrl = './downloads/Juleb_POS_Extension.zip';
+  let changelog = '';
+
+  const manifestResults = await Promise.allSettled(
+    MANIFEST_URLS.map((u) => fetchWithTimeout(`${u}?t=${now}`, {}, 2500))
+  );
+
+  for (let i = 0; i < manifestResults.length; i++) {
+    const r = manifestResults[i];
+    if (r.status !== 'fulfilled' || !r.value.ok) continue;
+    try {
+      const m = await r.value.json();
+      if (!m || !m.latestVersion) continue;
+      const cmp = compareSemver(m.latestVersion, latestVersion);
+      if (cmp > 0) {
+        latestVersion = String(m.latestVersion);
+        if (m.downloadUrl) downloadUrl = String(m.downloadUrl);
+        if (m.extensionDownloadUrl) extensionDownloadUrl = String(m.extensionDownloadUrl);
+        if (m.changelog) changelog = String(m.changelog);
+      } else if (cmp === 0 && i === 0) {
+        downloadUrl = './downloads/Pharmacy_Local_Server.bat';
+        if (m.extensionDownloadUrl) extensionDownloadUrl = String(m.extensionDownloadUrl);
+        if (m.changelog && !changelog) changelog = String(m.changelog);
+      }
+      if (m.latestExtensionVersion && compareSemver(m.latestExtensionVersion, latestExtensionVersion) > 0) {
+        latestExtensionVersion = String(m.latestExtensionVersion);
+      }
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+
+  const missingAnalyticsBridge = Boolean(syncOnline && !analyticsBridge);
+  const updateAvailable = Boolean(
+    runningVersion !== null &&
+      (compareSemver(runningVersion, latestVersion) < 0 || !isUnified || missingAnalyticsBridge)
+  );
+  const extensionUpdateAvailable = Boolean(
+    extPing.ready &&
+      extPing.version &&
+      compareSemver(extPing.version, latestExtensionVersion) < 0
+  );
+
+  return {
+    status: {
+      syncOnline,
+      printOnline,
+      extensionReady: extPing.ready,
+      extensionVersion: extPing.version,
+      runningVersion,
+      isUnified,
+      analyticsBridge,
+      printerName,
+      baseUrl: lastDiscoveredSyncBase,
+    },
+    update: {
+      updateAvailable,
+      extensionUpdateAvailable,
+      runningVersion,
+      latestVersion,
+      runningExtensionVersion: extPing.version,
+      latestExtensionVersion,
+      downloadUrl,
+      extensionDownloadUrl,
+      changelog,
+      missingAnalyticsBridge,
+    },
+  };
+}
+
+export async function fetchBranchSnapshot(
+  options: { metaOnly?: boolean } = {}
+): Promise<{
+  ok: boolean;
+  exists: boolean;
+  updatedAt: number;
+  meta?: Record<string, any>;
+  snapshot: BranchAnalyticsSnapshot | null;
+}> {
+  const metaOnly = Boolean(options.metaOnly);
+  const orderedSync = [
+    lastDiscoveredSyncBase,
+    ...LOCAL_SYNC_ENDPOINTS.filter((u) => u !== lastDiscoveredSyncBase),
+  ];
+
+  for (const base of orderedSync) {
+    try {
+      const res = await fetchWithTimeout(
+        `${base}/api/analytics/snapshot${metaOnly ? '?meta=1' : ''}`,
+        {},
+        metaOnly ? 2200 : 12000
+      );
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.ok) {
+          lastDiscoveredSyncBase = base;
+          if (metaOnly) {
+            return {
+              ok: true,
+              exists: Boolean(data.exists),
+              updatedAt: Number(data.updatedAt) || 0,
+              meta: data,
+              snapshot: null,
+            };
+          }
+          if (data.exists && Array.isArray(data.products)) {
+            return {
+              ok: true,
+              exists: true,
+              updatedAt: Number(data.updatedAt || data.syncedAt) || Date.now(),
+              snapshot: data as BranchAnalyticsSnapshot,
+            };
+          }
+          return { ok: true, exists: false, updatedAt: 0, snapshot: null };
+        }
+      }
+    } catch {
+      // try next
+    }
+  }
+
+  // Fallback via Chrome Extension bridge
+  const extRes = await sendExtensionMessage<any>(
+    'DATASOLU_GET_SNAPSHOT',
+    { metaOnly },
+    metaOnly ? 3000 : 12000
+  );
+  if (extRes && extRes.ok) {
+    if (metaOnly) {
+      return {
+        ok: true,
+        exists: Boolean(extRes.exists),
+        updatedAt: Number(extRes.updatedAt) || 0,
+        meta: extRes.meta,
+        snapshot: null,
+      };
+    }
+    if (extRes.snapshot && Array.isArray(extRes.snapshot.products)) {
+      return {
+        ok: true,
+        exists: true,
+        updatedAt: Number(extRes.updatedAt || extRes.snapshot.syncedAt) || Date.now(),
+        snapshot: extRes.snapshot as BranchAnalyticsSnapshot,
+      };
+    }
+  }
+
+  return { ok: false, exists: false, updatedAt: 0, snapshot: null };
+}
+
+export async function triggerBranchLiveSync(
+  periodDays = 90
+): Promise<{
+  ok: boolean;
+  julebTabOpen?: boolean;
+  fromCache?: boolean;
+  snapshot?: BranchAnalyticsSnapshot | null;
+  error?: string;
+}> {
+  const res = await sendExtensionMessage<any>('DATASOLU_SYNC_NOW', { periodDays }, 90000);
+  if (!res) {
+    return {
+      ok: false,
+      error: 'تعذّر التواصل مع إضافة جوجل كروم — تأكد من تثبيت الإضافة وتفعيلها.',
+    };
+  }
+  return res;
+}
+
+export async function fetchItemMovementCard(params: {
+  productId?: number;
+  productName?: string;
+  barcode?: string;
+  daysBack?: number;
+  fallbackItem?: ProductAnalyticsItem | null;
+}): Promise<{ ok: boolean; card?: ItemMovementCardData; error?: string }> {
+  // 1. Try live Juleb RPC via extension first
+  const extRes = await sendExtensionMessage<{ ok?: boolean; card?: ItemMovementCardData; error?: string }>(
+    'DATASOLU_GET_ITEM_CARD',
+    {
+      productId: params.productId,
+      productName: params.productName,
+      barcode: params.barcode,
+      daysBack: params.daysBack ?? 180,
+    },
+    30000
+  );
+
+  if (extRes && extRes.ok && extRes.card) {
+    return { ok: true, card: { ...extRes.card, source: 'juleb_live' } };
+  }
+
+  // 2. Fallback to local snapshot/sheet daily sales data
+  const it = params.fallbackItem;
+  if (it) {
+    const sortedDays = [...(it.dailySales || [])].sort((a, b) => a.date.localeCompare(b.date));
+    const totalOut = sortedDays.reduce((s, d) => s + d.qty, 0);
+    let running = it.currentStock ?? 0;
+    const entriesAsc = sortedDays.map((d, idx) => ({
+      id: `local-${idx}`,
+      date: d.date,
+      dateTime: d.date,
+      kind: 'sale_out' as const,
+      kindLabel: 'مبيعات يومية (من اللقطة المحفوظة)',
+      reference: `${d.txCount} عملية`,
+      counterparty: 'عملاء الفرع',
+      qtyIn: 0,
+      qtyOut: d.qty,
+      balanceAfter: 0,
+    }));
+    for (let i = entriesAsc.length - 1; i >= 0; i--) {
+      entriesAsc[i].balanceAfter = Math.round(running * 1000) / 1000;
+      running += entriesAsc[i].qtyOut;
+    }
+
+    return {
+      ok: true,
+      card: {
+        productId: it.productId,
+        productName: it.itemName,
+        code: it.defaultCode,
+        barcode: it.barcode,
+        category: it.category,
+        currentStock: it.currentStock ?? 0,
+        salePrice: it.unitPrice,
+        createdDate: it.productCreatedDate,
+        daysBack: params.daysBack ?? 180,
+        totalIn: it.totalReceivedQty ?? 0,
+        totalOut: Math.round(totalOut * 1000) / 1000,
+        firstReceiptDate: it.firstReceiptDate,
+        lastReceiptDate: it.lastReceiptDate,
+        receiptCount: it.receiptCount ?? 0,
+        activeOutDays: it.activeSaleDays,
+        maxSingleDayOut: it.maxSingleDayQty,
+        maxSingleDayDate: it.maxSingleDayDate,
+        entries: entriesAsc.reverse(),
+        dailySeries: sortedDays.map((d) => ({ date: d.date, qtyIn: 0, qtyOut: d.qty })),
+        source: 'local_snapshot',
+      },
+    };
+  }
+
+  return {
+    ok: false,
+    error: (extRes && extRes.error) || 'افتح تبويب جوليب (juleb.com) لجلب كارت الحركة التفصيلي.',
+  };
+}
+
+function buildSheet(name: string, rows: Record<string, any>[]): SheetData {
+  if (!rows.length) {
+    return { name, headers: [], rows: [], columns: [], rowCount: 0 };
+  }
+  const headers = Object.keys(rows[0]);
+  return {
+    name,
+    headers,
+    rows,
+    columns: analyzeColumns(headers, rows),
+    rowCount: rows.length,
+  };
+}
+
+export function buildWorkbooksFromSnapshot(
+  snapshot: BranchAnalyticsSnapshot,
+  lang: Language
+): { salesWorkbook: WorkbookData; inventoryWorkbook: WorkbookData } {
+  const isAr = lang === 'ar';
+  const branchName = snapshot.branchName || snapshot.branch?.name || (isAr ? 'الفرع' : 'Branch');
+  const prodMap = new Map(snapshot.products.map((p) => [p.id, p]));
+  const syncedDate = snapshot.syncedAt ? new Date(snapshot.syncedAt) : new Date();
+  const fallbackDate = snapshot.endDate || syncedDate.toISOString().split('T')[0];
+
+  const colDate = isAr ? 'التاريخ' : 'Date';
+  const colItem = isAr ? 'اسم الصنف' : 'Item Name';
+  const colCode = isAr ? 'رقم الصنف' : 'Item Code';
+  const colBarcode = isAr ? 'الباركود' : 'Barcode';
+  const colCat = isAr ? 'القسم / الفئة' : 'Category';
+  const colBranch = isAr ? 'الفرع / المنطقة' : 'Branch';
+  const colSoldQty = isAr ? 'الكمية المباعة' : 'Sold Qty';
+  const colStock = isAr ? 'المخزون الحالي' : 'Current Stock';
+  const colRev = isAr ? 'قيمة المبيعات' : 'Revenue';
+  const colCost = isAr ? 'التكلفة' : 'Cost';
+  const colProfit = isAr ? 'صافي الربح' : 'Profit';
+  const colTx = isAr ? 'عدد العمليات' : 'Transactions';
+  const colStatus = isAr ? 'حالة الطلب' : 'Status';
+  const colFirstIn = isAr ? 'تاريخ أول دخول' : 'First Entry Date';
+  const colLastIn = isAr ? 'تاريخ آخر دخول' : 'Last Entry Date';
+  const colRecCount = isAr ? 'عدد مرات الشراء' : 'Purchase Count';
+  const colCreated = isAr ? 'تاريخ الإنشاء' : 'Created Date';
+
+  const soldProductIds = new Set<number>();
+  const salesRows: Record<string, any>[] = [];
+  const inventoryRows: Record<string, any>[] = [];
+
+  for (const s of snapshot.dailyItemSales || []) {
+    const p = prodMap.get(s.p);
+    const itemName = p?.name || `#${s.p}`;
+    const catName = p?.category || (isAr ? 'عام' : 'General');
+    const qty = Number(s.q) || 0;
+    const rev = Math.round((Number(s.r) || 0) * 100) / 100;
+    const cost =
+      s.c !== undefined && s.c > 0
+        ? Math.round(Number(s.c) * 100) / 100
+        : p && p.costPrice > 0 && qty > 0
+        ? Math.round(p.costPrice * qty * 100) / 100
+        : Math.round(rev * 0.72 * 100) / 100;
+    const profit = Math.round((rev - cost) * 100) / 100;
+    const tx = Math.max(1, Number(s.n) || 1);
+
+    soldProductIds.add(s.p);
+
+    salesRows.push({
+      [colDate]: s.d,
+      [colItem]: itemName,
+      [colCat]: catName,
+      [colBranch]: branchName,
+      [colSoldQty]: qty,
+      [colRev]: rev,
+      [colCost]: cost,
+      [colProfit]: profit,
+      [colTx]: tx,
+      [colStatus]: isAr ? 'مكتمل' : 'Completed',
+    });
+
+    inventoryRows.push({
+      [colDate]: s.d,
+      [colItem]: itemName,
+      [colCode]: p?.code || '',
+      [colBarcode]: p?.barcode || '',
+      [colCat]: catName,
+      [colSoldQty]: qty,
+      [colStock]: p ? p.onHand : 0,
+      [colRev]: rev,
+      [colCost]: cost,
+      [colProfit]: profit,
+      [colFirstIn]: p?.firstReceiptDate || '',
+      [colLastIn]: p?.lastReceiptDate || '',
+      [colRecCount]: p?.receiptCount ?? 0,
+      [colCreated]: p?.createdDate || '',
+    });
+  }
+
+  // Add zero-sales stocked / received products so dead stock, new arrivals & stale items appear in Inventory
+  for (const p of snapshot.products || []) {
+    if (soldProductIds.has(p.id)) continue;
+    inventoryRows.push({
+      [colDate]: fallbackDate,
+      [colItem]: p.name,
+      [colCode]: p.code || '',
+      [colBarcode]: p.barcode || '',
+      [colCat]: p.category || (isAr ? 'عام' : 'General'),
+      [colSoldQty]: 0,
+      [colStock]: p.onHand ?? 0,
+      [colRev]: 0,
+      [colCost]: 0,
+      [colProfit]: 0,
+      [colFirstIn]: p.firstReceiptDate || '',
+      [colLastIn]: p.lastReceiptDate || '',
+      [colRecCount]: p.receiptCount ?? 0,
+      [colCreated]: p.createdDate || '',
+    });
+  }
+
+  const branchSummaryRows = (snapshot.dailyBranchTotals || []).map((b) => ({
+    [colDate]: b.date,
+    [colBranch]: branchName,
+    [isAr ? 'عدد الفواتير' : 'Orders Count']: b.orders,
+    [colRev]: b.revenue,
+  }));
+
+  const salesSheetName = isAr ? 'مبيعات الفرع اليومية' : 'Branch Daily Sales';
+  const summarySheetName = isAr ? 'ملخص المبيعات اليومي' : 'Daily Branch Summary';
+  const invSheetName = isAr ? 'حركة الأصناف والمخزون' : 'SKU Movement & Stock';
+
+  const salesSheets: Record<string, SheetData> = {
+    [salesSheetName]: buildSheet(salesSheetName, salesRows),
+  };
+  if (branchSummaryRows.length > 0) {
+    salesSheets[summarySheetName] = buildSheet(summarySheetName, branchSummaryRows);
+  }
+
+  const invSheets: Record<string, SheetData> = {
+    [invSheetName]: buildSheet(invSheetName, inventoryRows),
+  };
+
+  const fileLabel = isAr
+    ? `جوليب_مباشر_${branchName}_${snapshot.periodDays}يوم`
+    : `Juleb_Live_${branchName}_${snapshot.periodDays}d`;
+
+  return {
+    salesWorkbook: {
+      fileName: `${fileLabel} (Sales)`,
+      sheetNames: Object.keys(salesSheets),
+      activeSheet: salesSheetName,
+      sheets: salesSheets,
+      fileSize: 0,
+      uploadedAt: syncedDate,
+    },
+    inventoryWorkbook: {
+      fileName: `${fileLabel} (Inventory)`,
+      sheetNames: Object.keys(invSheets),
+      activeSheet: invSheetName,
+      sheets: invSheets,
+      fileSize: 0,
+      uploadedAt: syncedDate,
+    },
+  };
+}

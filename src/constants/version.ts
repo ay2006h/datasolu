@@ -1,6 +1,6 @@
-export const APP_VERSION = 'v2.6.0';
-export const APP_VERSION_NUMBER = '2.6.0';
-export const APP_LAST_UPDATED = '2026-11-12';
+export const APP_VERSION = 'v3.0.0';
+export const APP_VERSION_NUMBER = '3.0.0';
+export const APP_LAST_UPDATED = '2026-12-06';
 
 export interface VersionChangelogItem {
   version: string;
@@ -12,6 +12,28 @@ export interface VersionChangelogItem {
 }
 
 export const VERSION_CHANGELOG: VersionChangelogItem[] = [
+  {
+    version: 'v3.0.0',
+    date: '2026-12-06',
+    titleAr: 'الربط المباشر مع السيرفر الموحّد (deposit + الملصقات)، سحب بيانات الفرع وحركة الأصناف اليومية تلقائياً، كارت حركة صنف معين، وقواعد حماية الرواكد الذكية',
+    titleEn: 'Unified Server Integration, Auto Juleb Branch & Daily SKU Sync, Item Movement Card & Smart Dead-Stock Rules',
+    highlightsAr: [
+      'الربط الكامل مع السيرفر الموحّد (8080 + 9123) المشترك مع برنامجي الحسابات (deposit) والملصقات مع صفحة تعليمات التشغيل والتحميل.',
+      'تطبيق بيانات الفرع الفعلية (المبيعات والتوجيهات + المخزون وحركة الأصناف اليومية) تلقائياً بمجرد فتح الموقع على الجهاز.',
+      'إشعار تلقائي عند رفع أي تحديث للسيرفر أو الإضافة على أي من المواقع الثلاثة.',
+      'سحب حركة الأصناف باليوم في إضافة جوليب لتمييز الأصناف المنتظمة عن الأصناف التي تخرج بكمية كبيرة دفعة واحدة.',
+      'كارت حركة صنف معين تفصيلي (وارد شراء، تحويلات، مبيعات يومية، ورصيد متدرج).',
+      'حماية الأصناف الجديدة والواصلة حديثاً من الظهور في الرواكد، مع خيارات استبعاد وفلترة الأصناف التي لم تدخل منذ فترة أو اُشتريت مرة واحدة فقط.',
+    ],
+    highlightsEn: [
+      'Integrated with the Unified Pharmacy Server (8080 + 9123) shared with deposit & label printer, plus a dedicated Setup Guide page.',
+      'Automatic branch sales, guidance, stock & daily SKU movement loading on open via Chrome extension + local server.',
+      'Cross-site server and extension update notifications.',
+      'Daily SKU movement classification separating steady demand from single-day bulk spikes.',
+      'Single-item movement ledger card with incoming receipts, transfers, daily sales, and running balance.',
+      'Smart protection keeping new/recently arrived items out of dead stock, plus exclusion & dedicated filters for stale/one-time items.',
+    ],
+  },
   {
     version: 'v2.6.0',
     date: '2026-11-12',

@@ -614,6 +614,9 @@ import {
   ProductAnalyticsSummary,
   ItemMovementSpeed,
   RestockUrgency,
+  MovementPattern,
+  DailyItemSalePoint,
+  JulebProductSnapshot,
 } from '../types';
 
 /**
@@ -717,10 +720,42 @@ export const autoDetectProductMapping = (columns: ColumnInfo[]): ProductColumnMa
         'التاريخ', 'تاريخ', 'تاريخ العملية', 'تاريخ البيع', 'تاريخ الفاتورة', 'الفترة', 'الشهر',
         'date', 'order date', 'invoice date', 'sale date', 'period', 'time', 'month'
       ],
-      'date'
+      'date',
+      []
     ) ||
+    columns.find((c) => c.type === 'date' && !/دخول|إنشاء|receipt|entry|created/i.test(c.name))?.name ||
     columns.find((c) => c.type === 'date')?.name ||
     '';
+
+  const firstReceiptDateCol = findCol(
+    ['تاريخ أول دخول', 'أول دخول', 'first receipt', 'first entry'],
+    undefined,
+    [dateCol]
+  );
+
+  const lastReceiptDateCol = findCol(
+    ['تاريخ آخر دخول', 'آخر دخول', 'last receipt', 'last entry'],
+    undefined,
+    [dateCol, firstReceiptDateCol]
+  );
+
+  const receiptCountCol = findCol(
+    ['عدد مرات الشراء', 'عدد التوريدات', 'مرات الشراء', 'receipt count', 'purchase count'],
+    'number',
+    [soldQtyCol, currentStockCol, revenueCol, costCol, profitCol]
+  );
+
+  const productCreatedDateCol = findCol(
+    ['تاريخ الإنشاء', 'تاريخ الإضافة', 'created date', 'create_date'],
+    undefined,
+    [dateCol, firstReceiptDateCol, lastReceiptDateCol]
+  );
+
+  const barcodeCol = findCol(
+    ['الباركود', 'باركود', 'gtin', 'barcode'],
+    undefined,
+    [itemNameCol, categoryCol]
+  );
 
   const isRevUnit = isUnitPriceColumn(revenueCol);
   const isCostUnit = isUnitCostColumn(costCol);
@@ -736,7 +771,34 @@ export const autoDetectProductMapping = (columns: ColumnInfo[]): ProductColumnMa
     costType: isCostUnit ? 'unit_cost' : 'total',
     profitCol,
     dateCol,
+    firstReceiptDateCol,
+    lastReceiptDateCol,
+    receiptCountCol,
+    productCreatedDateCol,
+    barcodeCol,
   };
+};
+
+const toIsoDateStr = (val: any): string | null => {
+  if (val === null || val === undefined || val === '') return null;
+  if (typeof val === 'string') {
+    const m = val.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  }
+  const d = parseDateValue(val);
+  if (!d || isNaN(d.getTime())) return null;
+  const y = d.getFullYear();
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  const da = String(d.getDate()).padStart(2, '0');
+  return `${y}-${mo}-${da}`;
+};
+
+const daysBetweenIsoDates = (earlierIso: string | null, laterIso: string): number | null => {
+  if (!earlierIso || !laterIso) return null;
+  const t1 = new Date(`${earlierIso}T12:00:00`).getTime();
+  const t2 = new Date(`${laterIso}T12:00:00`).getTime();
+  if (isNaN(t1) || isNaN(t2)) return null;
+  return Math.max(0, Math.round((t2 - t1) / (1000 * 60 * 60 * 24)));
 };
 
 /**
@@ -744,6 +806,7 @@ export const autoDetectProductMapping = (columns: ColumnInfo[]): ProductColumnMa
  * - Best sellers & movement velocity (Fast / Medium / Slow)
  * - King Items (صنف كينج): Fast-moving + Highest Profit contributors
  * - Restock detection & Suggested Order Quantities based on sales velocity, target coverage days, and safety stock
+ * - Daily movement regularity vs bulk-spike detection + new/stale/one-time-purchase lifecycle rules
  */
 export const analyzeProductsAndInventory = (
   rows: Record<string, any>[],
@@ -756,10 +819,16 @@ export const analyzeProductsAndInventory = (
     safetyStockPercent: number;
     defaultPeriodDays: number;
     useManualPeriodDays?: boolean;
+    recentArrivalDays?: number;
+    staleNotEnteredDays?: number;
+    excludeLongNotEntered?: boolean;
+    excludeOneTimePurchase?: boolean;
+    snapshotProductsByName?: Map<string, JulebProductSnapshot>;
   },
   lang: 'ar' | 'en' = 'ar'
 ): {
   items: ProductAnalyticsItem[];
+  allItems: ProductAnalyticsItem[];
   summary: ProductAnalyticsSummary;
   categories: string[];
   dateBounds: { minDate: string; maxDate: string } | null;
@@ -851,6 +920,12 @@ export const analyzeProductsAndInventory = (
       hasExplicitProfit: boolean;
       hasExplicitCost: boolean;
       transactionsCount: number;
+      dailyMap: Map<string, DailyItemSalePoint>;
+      firstReceiptDate: string | null;
+      lastReceiptDate: string | null;
+      productCreatedDate: string | null;
+      receiptCount: number | null;
+      barcode: string;
     }
   >();
 
@@ -909,6 +984,15 @@ export const analyzeProductsAndInventory = (
     );
     const stockVal = hasStock ? parseCleanNumber(row[mapping.currentStockCol]) : null;
 
+    const rowDateIso = mapping.dateCol ? toIsoDateStr(row[mapping.dateCol]) : null;
+    const firstRecIso = mapping.firstReceiptDateCol ? toIsoDateStr(row[mapping.firstReceiptDateCol]) : null;
+    const lastRecIso = mapping.lastReceiptDateCol ? toIsoDateStr(row[mapping.lastReceiptDateCol]) : null;
+    const createdIso = mapping.productCreatedDateCol ? toIsoDateStr(row[mapping.productCreatedDateCol]) : null;
+    const recCntRaw = mapping.receiptCountCol && row[mapping.receiptCountCol] !== null && row[mapping.receiptCountCol] !== undefined && row[mapping.receiptCountCol] !== ''
+      ? parseCleanNumber(row[mapping.receiptCountCol])
+      : null;
+    const rowBarcode = mapping.barcodeCol && row[mapping.barcodeCol] ? String(row[mapping.barcodeCol]).trim() : '';
+
     if (!itemMap.has(itemName)) {
       itemMap.set(itemName, {
         itemName,
@@ -921,6 +1005,12 @@ export const analyzeProductsAndInventory = (
         hasExplicitProfit: hasProfit,
         hasExplicitCost: hasCost,
         transactionsCount: 0,
+        dailyMap: new Map(),
+        firstReceiptDate: firstRecIso,
+        lastReceiptDate: lastRecIso,
+        productCreatedDate: createdIso,
+        receiptCount: recCntRaw,
+        barcode: rowBarcode,
       });
     }
 
@@ -929,10 +1019,33 @@ export const analyzeProductsAndInventory = (
     entry.revenue += rev;
     entry.cost += computedCost;
     entry.profit += profit;
-    entry.transactionsCount += 1;
+    entry.transactionsCount += qty !== 0 || rev !== 0 ? 1 : 0;
     if (stockVal !== null) {
       // Keep latest row's current stock snapshot
       entry.currentStock = stockVal;
+    }
+    if (firstRecIso && (!entry.firstReceiptDate || firstRecIso < entry.firstReceiptDate)) {
+      entry.firstReceiptDate = firstRecIso;
+    }
+    if (lastRecIso && (!entry.lastReceiptDate || lastRecIso > entry.lastReceiptDate)) {
+      entry.lastReceiptDate = lastRecIso;
+    }
+    if (createdIso && !entry.productCreatedDate) {
+      entry.productCreatedDate = createdIso;
+    }
+    if (recCntRaw !== null && (entry.receiptCount === null || recCntRaw > entry.receiptCount)) {
+      entry.receiptCount = recCntRaw;
+    }
+    if (rowBarcode && !entry.barcode) {
+      entry.barcode = rowBarcode;
+    }
+    if (rowDateIso && (qty !== 0 || rev !== 0)) {
+      const prevD = entry.dailyMap.get(rowDateIso) || { date: rowDateIso, qty: 0, revenue: 0, cost: 0, txCount: 0 };
+      prevD.qty += qty;
+      prevD.revenue += rev;
+      prevD.cost = (prevD.cost || 0) + computedCost;
+      prevD.txCount += 1;
+      entry.dailyMap.set(rowDateIso, prevD);
     }
   });
 
@@ -982,11 +1095,14 @@ export const analyzeProductsAndInventory = (
     kingSet.set(item.itemName, index + 1);
   });
 
-  // 6. Build full ProductAnalyticsItem list with Restock & Suggested Order Quantity calculations
+  // 6. Build full ProductAnalyticsItem list with Restock, Daily Regularity & Lifecycle Flags
   const targetDays = Math.max(1, options.targetCoverageDays || 30);
   const safetyMultiplier = 1 + Math.max(0, options.safetyStockPercent || 20) / 100;
+  const recentArrivalDays = Math.max(1, options.recentArrivalDays ?? 30);
+  const staleNotEnteredDays = Math.max(7, options.staleNotEnteredDays ?? 120);
+  const refDateIso = dateBounds?.maxDate || new Date().toISOString().split('T')[0];
 
-  const items: ProductAnalyticsItem[] = sortedByQty.map((raw, index) => {
+  const allItems: ProductAnalyticsItem[] = sortedByQty.map((raw, index) => {
     const speed = movementMap.get(raw.itemName) || 'slow';
     const isKingItem = kingSet.has(raw.itemName);
     const kingRank = kingSet.get(raw.itemName);
@@ -994,11 +1110,86 @@ export const analyzeProductsAndInventory = (
     const dailyRunRate = analyzedDaysCount > 0 ? raw.soldQty / analyzedDaysCount : 0;
     const unitPrice = raw.soldQty > 0 ? raw.revenue / raw.soldQty : 0;
     const unitProfit = raw.soldQty > 0 ? raw.profit / raw.soldQty : 0;
-    const unitCost = raw.soldQty > 0 ? raw.cost / raw.soldQty : 0;
     const profitMarginPercent = raw.revenue > 0 ? Math.round((raw.profit / raw.revenue) * 1000) / 10 : 0;
 
+    // Daily Movement Pattern (Regular vs Bulk Spike vs Sporadic)
+    const dailySales = Array.from(raw.dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+    let activeSaleDays = 0;
+    let maxSingleDayQty = 0;
+    let maxSingleDayDate: string | null = null;
+    let sumSqShares = 0;
+
+    dailySales.forEach((d) => {
+      if (d.qty > 0) {
+        activeSaleDays += 1;
+        if (d.qty > maxSingleDayQty) {
+          maxSingleDayQty = d.qty;
+          maxSingleDayDate = d.date;
+        }
+        if (raw.soldQty > 0) {
+          const share = d.qty / raw.soldQty;
+          sumSqShares += share * share;
+        }
+      }
+    });
+
+    const maxDaySharePercent = raw.soldQty > 0 ? Math.round((maxSingleDayQty / raw.soldQty) * 1000) / 10 : 0;
+    const effectiveActiveDays = sumSqShares > 0 ? Math.round((1 / sumSqShares) * 10) / 10 : 0;
+    const regularityScore =
+      raw.soldQty <= 0
+        ? 0
+        : Math.max(
+            0,
+            Math.min(100, Math.round((100 - maxDaySharePercent) * 0.65 + Math.min(effectiveActiveDays, 10) * 3.5))
+          );
+
+    const minRegularDays = Math.min(3, Math.max(2, Math.floor(analyzedDaysCount / 5)));
+    let movementPattern: MovementPattern = 'no_sales';
+    if (raw.soldQty <= 0) {
+      movementPattern = 'no_sales';
+    } else if (
+      raw.soldQty >= 2 &&
+      (maxDaySharePercent >= 60 || (activeSaleDays <= 2 && maxSingleDayQty >= 4 && maxDaySharePercent >= 50))
+    ) {
+      movementPattern = 'bulk_spike';
+    } else if (activeSaleDays >= minRegularDays && maxDaySharePercent < 55 && effectiveActiveDays >= 2.2) {
+      movementPattern = 'regular';
+    } else {
+      movementPattern = 'sporadic';
+    }
+
+    // Lifecycle & Receipt Metadata (from mapped columns or Juleb snapshot enrichment)
+    const snapProd = options.snapshotProductsByName?.get(raw.itemName.trim().toLowerCase());
+    const firstReceiptDate = raw.firstReceiptDate || snapProd?.firstReceiptDate || null;
+    const lastReceiptDate = raw.lastReceiptDate || snapProd?.lastReceiptDate || null;
+    const productCreatedDate = raw.productCreatedDate || snapProd?.createdDate || null;
+    const receiptCount = raw.receiptCount !== null ? raw.receiptCount : (snapProd?.receiptCount ?? null);
+    const totalReceivedQty = snapProd?.totalReceivedQty ?? null;
+
+    const earliestAnchor = firstReceiptDate || productCreatedDate;
+    const daysInBranch = daysBetweenIsoDates(earliestAnchor, refDateIso);
+    const daysSinceLastReceipt = daysBetweenIsoDates(lastReceiptDate, refDateIso);
+
+    const isNewItem = Boolean(
+      (firstReceiptDate && (daysBetweenIsoDates(firstReceiptDate, refDateIso) ?? 9999) <= recentArrivalDays) ||
+        (productCreatedDate && (daysBetweenIsoDates(productCreatedDate, refDateIso) ?? 9999) <= recentArrivalDays)
+    );
+    const isRecentArrival = Boolean(
+      lastReceiptDate && daysSinceLastReceipt !== null && daysSinceLastReceipt <= recentArrivalDays
+    );
+    const isLongNotEntered = Boolean(
+      lastReceiptDate && daysSinceLastReceipt !== null && daysSinceLastReceipt >= staleNotEnteredDays
+    );
+    const isOneTimePurchase = Boolean(receiptCount === 1 && !isNewItem && !isRecentArrival);
+
     // Velocity weight: King & Fast items get full safety buffer; Medium gets 85% buffer; Slow gets 50% buffer
-    const velocityBufferFactor = isKingItem ? safetyMultiplier * 1.1 : speed === 'fast' ? safetyMultiplier : speed === 'medium' ? 1 + (safetyMultiplier - 1) * 0.6 : 1.0;
+    const velocityBufferFactor = isKingItem
+      ? safetyMultiplier * 1.1
+      : speed === 'fast'
+      ? safetyMultiplier
+      : speed === 'medium'
+      ? 1 + (safetyMultiplier - 1) * 0.6
+      : 1.0;
 
     const requiredForPeriod = dailyRunRate * targetDays * velocityBufferFactor;
 
@@ -1011,17 +1202,19 @@ export const analyzeProductsAndInventory = (
       const deficit = requiredForPeriod - raw.currentStock;
       suggestedOrderQty = deficit > 0 ? Math.ceil(deficit) : 0;
 
-      if (raw.currentStock <= 0 || daysOfInventoryLeft <= 7 || (isKingItem && daysOfInventoryLeft <= 12)) {
+      if (raw.soldQty <= 0) {
+        restockUrgency =
+          !isNewItem && !isRecentArrival && raw.currentStock > 0 ? 'overstock' : 'sufficient';
+      } else if (raw.currentStock <= 0 || daysOfInventoryLeft <= 7 || (isKingItem && daysOfInventoryLeft <= 12)) {
         restockUrgency = 'critical';
       } else if (daysOfInventoryLeft < targetDays || suggestedOrderQty > 0) {
         restockUrgency = 'needed';
-      } else if (daysOfInventoryLeft > targetDays * 2.5 && speed === 'slow') {
+      } else if (daysOfInventoryLeft > targetDays * 2.5 && speed === 'slow' && !isNewItem && !isRecentArrival) {
         restockUrgency = 'overstock';
       } else {
         restockUrgency = 'sufficient';
       }
     } else {
-      // No Current Stock column mapped: suggest replenishment quantity for the upcoming target period
       suggestedOrderQty = Math.ceil(requiredForPeriod);
       if (isKingItem || speed === 'fast') {
         restockUrgency = 'critical';
@@ -1034,6 +1227,9 @@ export const analyzeProductsAndInventory = (
 
     return {
       id: `prod-${index + 1}`,
+      productId: snapProd?.id,
+      barcode: raw.barcode || snapProd?.barcode || '',
+      defaultCode: snapProd?.code || '',
       itemName: raw.itemName,
       category: raw.category,
       soldQty: Math.round(raw.soldQty * 100) / 100,
@@ -1055,7 +1251,32 @@ export const analyzeProductsAndInventory = (
       restockUrgency,
       suggestedOrderQty,
       transactionsCount: raw.transactionsCount,
+      dailySales,
+      activeSaleDays,
+      maxSingleDayQty: Math.round(maxSingleDayQty * 100) / 100,
+      maxSingleDayDate,
+      maxDaySharePercent,
+      effectiveActiveDays,
+      regularityScore,
+      movementPattern,
+      firstReceiptDate,
+      lastReceiptDate,
+      productCreatedDate,
+      receiptCount,
+      totalReceivedQty,
+      daysInBranch,
+      daysSinceLastReceipt,
+      isNewItem,
+      isRecentArrival,
+      isLongNotEntered,
+      isOneTimePurchase,
     };
+  });
+
+  const items = allItems.filter((it) => {
+    if (options.excludeLongNotEntered && it.isLongNotEntered) return false;
+    if (options.excludeOneTimePurchase && it.isOneTimePurchase) return false;
+    return true;
   });
 
   const fastMovingCount = items.filter((i) => i.movementSpeed === 'fast').length;
@@ -1069,8 +1290,16 @@ export const analyzeProductsAndInventory = (
     return sum + i.suggestedOrderQty * unitCost;
   }, 0);
 
+  const regularPatternCount = items.filter((i) => i.movementPattern === 'regular').length;
+  const bulkSpikeCount = items.filter((i) => i.movementPattern === 'bulk_spike').length;
+  const newOrRecentCount = allItems.filter((i) => i.isNewItem || i.isRecentArrival).length;
+  const longNotEnteredCount = allItems.filter((i) => i.isLongNotEntered).length;
+  const oneTimePurchaseCount = allItems.filter((i) => i.isOneTimePurchase).length;
+  const staleOrOneTimeCount = allItems.filter((i) => i.isLongNotEntered || i.isOneTimePurchase).length;
+
   return {
     items,
+    allItems,
     summary: {
       totalUniqueItems: items.length,
       totalSoldQty: Math.round(totalSoldQty * 100) / 100,
@@ -1088,6 +1317,13 @@ export const analyzeProductsAndInventory = (
       estimatedRestockCost: Math.round(estimatedRestockCost),
       topKingItem: kingItems[0] || null,
       topSellingItem: items[0] || null,
+      regularPatternCount,
+      bulkSpikeCount,
+      newOrRecentCount,
+      staleOrOneTimeCount,
+      longNotEnteredCount,
+      oneTimePurchaseCount,
+      excludedCount: allItems.length - items.length,
     },
     categories: Array.from(categorySet),
     dateBounds,

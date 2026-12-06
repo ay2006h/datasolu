@@ -155,7 +155,7 @@ export const parseExcelFile = async (file: File): Promise<WorkbookData> => {
   };
 };
 
-const analyzeColumns = (headers: string[], rows: Record<string, any>[]): ColumnInfo[] => {
+export const analyzeColumns = (headers: string[], rows: Record<string, any>[]): ColumnInfo[] => {
   return headers.map((header) => {
     const values = rows.map((r) => r[header]).filter((v) => v !== null && v !== undefined && v !== '');
     const uniqueValues = new Set(values);

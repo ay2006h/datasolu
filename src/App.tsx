@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { Navbar } from './components/Navbar';
 import { FileUpload } from './components/FileUpload';
 import { KpiCards } from './components/KpiCards';
@@ -13,8 +13,16 @@ import { ProductInventoryAnalysis } from './components/ProductInventoryAnalysis'
 import { SalesMappingAndSwot } from './components/SalesMappingAndSwot';
 import { SalesTargetAndComparisonPanel } from './components/SalesTargetAndComparisonPanel';
 import { StockMarketAnalysis } from './components/StockMarketAnalysis';
+import { ServerGuidePage } from './components/ServerGuidePage';
 import { useI18n } from './locales/i18nContext';
-import { AppMode, SalesColumnMapping, WorkbookData } from './types';
+import {
+  AppMode,
+  BranchAnalyticsSnapshot,
+  SalesColumnMapping,
+  UnifiedServerStatus,
+  UnifiedServerUpdateInfo,
+  WorkbookData,
+} from './types';
 import {
   computeKpiMetrics,
   computeBusinessStatus,
@@ -29,6 +37,14 @@ import {
   getSectionCurrency,
   setSectionCurrency,
 } from './utils/currencyManager';
+import {
+  buildWorkbooksFromSnapshot,
+  checkUnifiedServerStatusAndUpdate,
+  EXPECTED_EXTENSION_VERSION,
+  EXPECTED_SERVER_VERSION,
+  fetchBranchSnapshot,
+  triggerBranchLiveSync,
+} from './utils/localServerBridge';
 import { APP_VERSION } from './constants/version';
 import {
   Sparkles,
@@ -48,6 +64,10 @@ import {
   Compass,
   Lock,
   Trash2,
+  RefreshCw,
+  Server,
+  Download,
+  X,
 } from 'lucide-react';
 
 export const App: React.FC = () => {
@@ -60,7 +80,12 @@ export const App: React.FC = () => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const modeParam = params.get('mode');
-      if (modeParam === 'sales' || modeParam === 'inventory' || modeParam === 'stocks') {
+      if (
+        modeParam === 'sales' ||
+        modeParam === 'inventory' ||
+        modeParam === 'stocks' ||
+        modeParam === 'guide'
+      ) {
         return modeParam;
       }
     }
@@ -126,6 +151,10 @@ export const App: React.FC = () => {
             : 'Integrated Stock Market Guidance Platform: Featured picks, personal thesis notes, buy/sell portfolio tracking, and risk-managed trade plans (for guidance only).'
         );
       }
+    } else if (appMode === 'guide') {
+      document.title = isAr
+        ? 'دليل تشغيل السيرفر الموحّد وربط جوليب | DataSolu BI Pro'
+        : 'Unified Server & Juleb Extension Setup Guide | DataSolu BI Pro';
     } else {
       document.title = isAr
         ? 'DataSolu BI Pro | منصة تحليل المبيعات والمخزون والبورصة المتكاملة'
@@ -158,6 +187,48 @@ export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<string>('dashboard');
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [exportMessage, setExportMessage] = useState<string | null>(null);
+
+  // Unified Local Server & Chrome Extension Live Sync State
+  const [serverStatus, setServerStatus] = useState<UnifiedServerStatus>({
+    syncOnline: false,
+    printOnline: false,
+    extensionReady: false,
+    extensionVersion: null,
+    runningVersion: null,
+    isUnified: false,
+    analyticsBridge: false,
+    printerName: '',
+    baseUrl: 'http://127.0.0.1:8080',
+  });
+  const [updateInfo, setUpdateInfo] = useState<UnifiedServerUpdateInfo | null>(null);
+  const [updateDismissed, setUpdateDismissed] = useState<boolean>(false);
+  const serverUpdateWasShownRef = useRef<boolean>(false);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [liveSnapshot, setLiveSnapshot] = useState<BranchAnalyticsSnapshot | null>(null);
+  const [syncingLive, setSyncingLive] = useState<boolean>(false);
+  const [syncPeriodDays, setSyncPeriodDays] = useState<number>(() => {
+    try {
+      return Math.max(7, Number(localStorage.getItem('datasolu_live_sync_days_v1')) || 90);
+    } catch {
+      return 90;
+    }
+  });
+  const autoSyncTriggeredRef = useRef<boolean>(false);
+
+  const showNotice = useCallback((msg: string) => {
+    setToastMsg(msg);
+    setTimeout(() => {
+      setToastMsg((prev) => (prev === msg ? null : prev));
+    }, 5000);
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('datasolu_live_sync_days_v1', String(syncPeriodDays));
+    } catch {
+      // ignore
+    }
+  }, [syncPeriodDays]);
 
   // Persist user-uploaded Sales & Inventory workbooks to internal browser storage
   useEffect(() => {
@@ -231,6 +302,138 @@ export const App: React.FC = () => {
     setSectionCurrency('inventory', curr);
     setInventoryCurrencyState(curr);
   };
+
+  const applyBranchSnapshotToWorkbooks = useCallback(
+    (snapshot: BranchAnalyticsSnapshot, notify = false) => {
+      if (!snapshot || !Array.isArray(snapshot.products)) return;
+      setLiveSnapshot(snapshot);
+      const { salesWorkbook: nextSales, inventoryWorkbook: nextInv } = buildWorkbooksFromSnapshot(
+        snapshot,
+        language
+      );
+      setSalesWorkbook(nextSales);
+      setInventoryWorkbook(nextInv);
+
+      // Align section currency with branch currency symbol if Egyptian Pound vs Saudi Riyal
+      const sym = String(snapshot.currencySymbol || '');
+      if (/ج\.م|EGP/i.test(sym)) {
+        setSectionCurrency('sales', 'EGP');
+        setSectionCurrency('inventory', 'EGP');
+        setSalesCurrencyState('EGP');
+        setInventoryCurrencyState('EGP');
+      } else if (/ر\.س|SAR/i.test(sym)) {
+        setSectionCurrency('sales', 'SAR');
+        setSectionCurrency('inventory', 'SAR');
+        setSalesCurrencyState('SAR');
+        setInventoryCurrencyState('SAR');
+      }
+
+      if (notify) {
+        const bName = snapshot.branchName || snapshot.branch?.name || (isAr ? 'الفرع' : 'Branch');
+        showNotice(
+          isAr
+            ? `✅ تم تحميل بيانات فرع (${bName}) تلقائياً: ${snapshot.products.length} صنف`
+            : `✅ Loaded live branch (${bName}): ${snapshot.products.length} SKUs`
+        );
+      }
+    },
+    [language, isAr, showNotice]
+  );
+
+  const refreshServerAndUpdates = useCallback(
+    async (force = false) => {
+      const { status, update } = await checkUnifiedServerStatusAndUpdate(force);
+      setServerStatus(status);
+      setUpdateInfo(update);
+      if (update.updateAvailable || update.extensionUpdateAvailable) {
+        serverUpdateWasShownRef.current = true;
+      } else if (serverUpdateWasShownRef.current) {
+        serverUpdateWasShownRef.current = false;
+        setUpdateDismissed(false);
+        showNotice(
+          isAr
+            ? `✅ تم تحديث السيرفر الموحّد بنجاح إلى الإصدار v${status.runningVersion || EXPECTED_SERVER_VERSION}`
+            : `✅ Unified Server updated to v${status.runningVersion || EXPECTED_SERVER_VERSION}`
+        );
+      }
+      return status;
+    },
+    [isAr, showNotice]
+  );
+
+  const handleLiveSyncFromJuleb = useCallback(
+    async (overrideDays?: number, silent = false) => {
+      const days = overrideDays ?? syncPeriodDays;
+      setSyncingLive(true);
+      try {
+        const res = await triggerBranchLiveSync(days);
+        if (res.ok && res.snapshot) {
+          applyBranchSnapshotToWorkbooks(res.snapshot, !silent);
+        } else if (!silent && res.error) {
+          showNotice(`⚠️ ${res.error}`);
+        }
+      } finally {
+        setSyncingLive(false);
+      }
+    },
+    [syncPeriodDays, applyBranchSnapshotToWorkbooks, showNotice]
+  );
+
+  // On mount: check unified server + automatically pull & apply actual branch data
+  useEffect(() => {
+    let cancelled = false;
+
+    const bootSync = async () => {
+      const st = await refreshServerAndUpdates(true);
+      if (cancelled) return;
+
+      const snapRes = await fetchBranchSnapshot({ metaOnly: false });
+      if (cancelled) return;
+
+      if (snapRes.exists && snapRes.snapshot) {
+        applyBranchSnapshotToWorkbooks(snapRes.snapshot, true);
+        const ageMs = Date.now() - (snapRes.updatedAt || snapRes.snapshot.syncedAt || 0);
+        if (st.extensionReady && ageMs > 20 * 60 * 1000 && !autoSyncTriggeredRef.current) {
+          autoSyncTriggeredRef.current = true;
+          handleLiveSyncFromJuleb(syncPeriodDays, true);
+        }
+      } else if (st.extensionReady && !autoSyncTriggeredRef.current) {
+        autoSyncTriggeredRef.current = true;
+        handleLiveSyncFromJuleb(syncPeriodDays, false);
+      }
+    };
+
+    bootSync();
+
+    const onExtReady = (event: MessageEvent) => {
+      if (event.source === window && event.data?.source === 'datasolu-ext' && event.data?.type === 'DATASOLU_EXT_READY') {
+        refreshServerAndUpdates(false);
+        if (!autoSyncTriggeredRef.current) {
+          autoSyncTriggeredRef.current = true;
+          fetchBranchSnapshot({ metaOnly: false }).then((snapRes) => {
+            if (cancelled) return;
+            if (snapRes.exists && snapRes.snapshot) {
+              applyBranchSnapshotToWorkbooks(snapRes.snapshot, false);
+            } else {
+              handleLiveSyncFromJuleb(syncPeriodDays, false);
+            }
+          });
+        }
+      }
+    };
+
+    window.addEventListener('message', onExtReady);
+    const interval = setInterval(() => {
+      refreshServerAndUpdates(false);
+    }, 25000);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('message', onExtReady);
+      clearInterval(interval);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (activeSalesSheet) {
@@ -371,7 +574,75 @@ export const App: React.FC = () => {
         hasData={!!currentWorkbook}
         activeTab={activeTab}
         setActiveTab={setActiveTab}
+        serverStatus={serverStatus}
+        branchName={liveSnapshot?.branchName || liveSnapshot?.branch?.name}
       />
+
+      {/* Unified Server / Extension Update Notification Banner */}
+      {updateInfo && (updateInfo.updateAvailable || updateInfo.extensionUpdateAvailable) && !updateDismissed && (
+        <div className="bg-gradient-to-r from-amber-500/15 via-emerald-500/10 to-amber-500/15 border-b border-amber-400/50 px-4 py-2.5">
+          <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-base">🔄</span>
+              <strong className="text-amber-700 dark:text-amber-300 font-black">
+                {updateInfo.updateAvailable
+                  ? isAr
+                    ? `يتوفر تحديث جديد للسيرفر الموحّد (v${updateInfo.latestVersion})`
+                    : `Unified Server update available (v${updateInfo.latestVersion})`
+                  : isAr
+                  ? `يتوفر تحديث جديد لإضافة جوليب (v${updateInfo.latestExtensionVersion})`
+                  : `Extension update available (v${updateInfo.latestExtensionVersion})`}
+              </strong>
+              <span className="text-slate-600 dark:text-slate-300">
+                {updateInfo.updateAvailable
+                  ? isAr
+                    ? `(الحالي على جهازك: v${updateInfo.runningVersion || '?'} — يخدم deposit + الملصقات + DataSolu)`
+                    : `(Running: v${updateInfo.runningVersion || '?'})`
+                  : isAr
+                  ? `(المثبت: v${updateInfo.runningExtensionVersion || '?'} ← الجديد: v${updateInfo.latestExtensionVersion})`
+                  : `(Installed: v${updateInfo.runningExtensionVersion || '?'})`}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              {updateInfo.updateAvailable && (
+                <a
+                  href={updateInfo.downloadUrl || './downloads/Pharmacy_Local_Server.bat'}
+                  download="Pharmacy_Local_Server.bat"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold shadow-sm"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{isAr ? 'تحميل وتحديث السيرفر' : 'Update Server'}</span>
+                </a>
+              )}
+              {updateInfo.extensionUpdateAvailable && (
+                <a
+                  href={updateInfo.extensionDownloadUrl || './downloads/Juleb_POS_Extension.zip'}
+                  download="Juleb_POS_Extension.zip"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-brand-600 hover:bg-brand-700 text-white font-extrabold shadow-sm"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{isAr ? 'تحديث الإضافة' : 'Update Extension'}</span>
+                </a>
+              )}
+              <button
+                type="button"
+                onClick={() => setUpdateDismissed(true)}
+                className="p-1.5 rounded-lg bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-300"
+                title={isAr ? 'لاحقاً' : 'Dismiss'}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Live Sync Toast Notification */}
+      {toastMsg && (
+        <div className="sticky top-16 z-40 bg-emerald-600 text-white text-xs font-bold py-2.5 px-4 text-center shadow-md flex items-center justify-center gap-2">
+          <span>{toastMsg}</span>
+        </div>
+      )}
 
       {/* Export status notification banner */}
       {exportMessage && (
@@ -383,6 +654,96 @@ export const App: React.FC = () => {
 
       {/* Main Content Body */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-10 space-y-8">
+        {/* Live Branch Sync Status Strip on Home, Sales, Inventory */}
+        {(appMode === 'home' || appMode === 'sales' || appMode === 'inventory') && (
+          <div className="rounded-2xl bg-white dark:bg-slate-800/95 border border-slate-200 dark:border-slate-700 px-4 py-3 shadow-xs flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full font-extrabold border ${
+                  liveSnapshot
+                    ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                    : serverStatus.syncOnline || serverStatus.extensionReady
+                    ? 'bg-sky-50 dark:bg-sky-950/60 border-sky-200 dark:border-sky-800 text-sky-700 dark:text-sky-300'
+                    : 'bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300'
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    serverStatus.syncOnline ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'
+                  }`}
+                />
+                <span>
+                  {liveSnapshot
+                    ? isAr
+                      ? `بيانات جوليب الفعلية للفرع: ${liveSnapshot.branchName || liveSnapshot.branch?.name || 'الفرع'} (${liveSnapshot.products.length} صنف)`
+                      : `Live Branch: ${liveSnapshot.branchName || liveSnapshot.branch?.name || 'Branch'} (${liveSnapshot.products.length} SKUs)`
+                    : serverStatus.syncOnline
+                    ? isAr
+                      ? `متصل بالسيرفر الموحّد v${serverStatus.runningVersion || EXPECTED_SERVER_VERSION} — بانتظار المزامنة من جوليب`
+                      : `Connected to Unified Server v${serverStatus.runningVersion || EXPECTED_SERVER_VERSION}`
+                    : isAr
+                    ? 'السيرفر المحلي غير مشغّل — افتح دليل السيرفر للربط التلقائي مع جوليب'
+                    : 'Unified Server offline — open Setup Guide'}
+                </span>
+              </span>
+
+              {liveSnapshot?.syncedAt && (
+                <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                  {isAr ? 'آخر مزامنة:' : 'Synced:'}{' '}
+                  {new Date(liveSnapshot.syncedAt).toLocaleString(isAr ? 'ar-EG' : 'en-US', {
+                    month: 'numeric',
+                    day: 'numeric',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={syncPeriodDays}
+                onChange={(e) => setSyncPeriodDays(Number(e.target.value))}
+                className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-bold text-slate-800 dark:text-slate-200"
+                title={isAr ? 'فترة سحب بيانات جوليب' : 'Juleb Sync Period'}
+              >
+                <option value={30}>{isAr ? 'آخر 30 يوم' : '30 days'}</option>
+                <option value={60}>{isAr ? 'آخر 60 يوم' : '60 days'}</option>
+                <option value={90}>{isAr ? 'آخر 90 يوم' : '90 days'}</option>
+                <option value={180}>{isAr ? 'آخر 180 يوم' : '180 days'}</option>
+                <option value={365}>{isAr ? 'آخر 365 يوم' : '365 days'}</option>
+              </select>
+
+              <button
+                type="button"
+                disabled={syncingLive}
+                onClick={() => handleLiveSyncFromJuleb(syncPeriodDays, false)}
+                className="px-3 py-1.5 rounded-xl bg-brand-600 hover:bg-brand-700 disabled:opacity-60 text-white font-extrabold flex items-center gap-1.5 shadow-xs"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingLive ? 'animate-spin' : ''}`} />
+                <span>
+                  {syncingLive
+                    ? isAr
+                      ? 'جاري التحديث...'
+                      : 'Syncing...'
+                    : isAr
+                    ? 'تحديث من جوليب الآن'
+                    : 'Sync Juleb Now'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setAppMode('guide')}
+                className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 font-extrabold flex items-center gap-1"
+              >
+                <Server className="w-3.5 h-3.5 text-brand-500" />
+                <span>{isAr ? 'التعليمات والتحميل' : 'Setup Guide'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* =====================================================================
             VIEW 1: MAIN LANDING GATEWAY (منصة التحليلات البيانية الذكية القابلة للتوسع)
            ===================================================================== */}
@@ -677,6 +1038,34 @@ export const App: React.FC = () => {
               </div>
             </div>
 
+            {/* Unified Server & Setup Guide Quick Banner */}
+            <div className="rounded-2xl bg-gradient-to-r from-emerald-500/10 via-brand-500/10 to-indigo-500/10 border border-emerald-300/60 dark:border-emerald-800/60 p-4 sm:p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center flex-shrink-0 shadow-sm">
+                  <Server className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-xs sm:text-sm font-black text-slate-900 dark:text-white">
+                    {isAr
+                      ? `الربط الموحّد مع السيرفر المحلي (v${EXPECTED_SERVER_VERSION}) وإضافة جوليب (v${EXPECTED_EXTENSION_VERSION})`
+                      : `Unified Local Server (v${EXPECTED_SERVER_VERSION}) & Juleb Extension (v${EXPECTED_EXTENSION_VERSION})`}
+                  </h3>
+                  <p className="text-[11px] sm:text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                    {isAr
+                      ? 'مشترك مع برنامجي الحسابات (deposit) والملصقات — يجلب المبيعات والتوجيهات والمخزون وحركة الأصناف اليومية تلقائياً بمجرد فتح الموقع.'
+                      : 'Shared with deposit & label printer — automatically pulls live branch sales, guidance, stock & daily SKU movements on open.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAppMode('guide')}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold whitespace-nowrap shadow-sm"
+              >
+                {isAr ? 'فتح صفحة التعليمات والتحميل' : 'Open Setup & Downloads'}
+              </button>
+            </div>
+
             {/* Extensible Analytics Platform Banner (قابلية إضافة وحدات تحليلية جديدة) */}
             <div className="rounded-2xl bg-white dark:bg-slate-800/70 border border-dashed border-slate-300 dark:border-slate-700 p-4 sm:p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div className="flex items-center gap-3">
@@ -945,7 +1334,11 @@ export const App: React.FC = () => {
                 {/* 1. Main Product Velocity, King Items, Manual Period & Restock Engine */}
                 {(activeTab === 'inventory_main' || activeTab === 'dashboard') && (
                   <section>
-                    <ProductInventoryAnalysis sheet={activeInventorySheet} />
+                    <ProductInventoryAnalysis
+                      sheet={activeInventorySheet}
+                      liveSnapshot={liveSnapshot}
+                      extensionReady={serverStatus.extensionReady}
+                    />
                   </section>
                 )}
 
@@ -977,6 +1370,22 @@ export const App: React.FC = () => {
               setActiveSubTab={setActiveTab}
             />
           </div>
+        )}
+
+        {/* =====================================================================
+            VIEW 5: UNIFIED SERVER & EXTENSION SETUP GUIDE (صفحة التعليمات والتحميل)
+           ===================================================================== */}
+        {appMode === 'guide' && (
+          <ServerGuidePage
+            serverStatus={serverStatus}
+            updateInfo={updateInfo}
+            liveSnapshot={liveSnapshot}
+            syncPeriodDays={syncPeriodDays}
+            setSyncPeriodDays={setSyncPeriodDays}
+            syncingLive={syncingLive}
+            onCheckConnection={() => refreshServerAndUpdates(true)}
+            onSyncNow={() => handleLiveSyncFromJuleb(syncPeriodDays, false)}
+          />
         )}
       </main>
 

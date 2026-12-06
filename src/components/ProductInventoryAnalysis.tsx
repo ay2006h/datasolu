@@ -25,6 +25,10 @@ import {
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
+  Activity,
+  Zap,
+  ShieldCheck,
+  Clock,
 } from 'lucide-react';
 import {
   Chart as ChartJS,
@@ -41,9 +45,13 @@ import { useI18n } from '../locales/i18nContext';
 import {
   SheetData,
   ProductColumnMapping,
+  ProductAnalyticsItem,
   ItemMovementSpeed,
   RestockUrgency,
+  BranchAnalyticsSnapshot,
+  JulebProductSnapshot,
 } from '../types';
+import { ItemMovementCardModal } from './ItemMovementCardModal';
 import {
   autoDetectProductMapping,
   analyzeProductsAndInventory,
@@ -59,9 +67,15 @@ ChartJS.register(CategoryScale, LinearScale, BarElement, Title, Tooltip, Legend)
 
 interface ProductInventoryAnalysisProps {
   sheet: SheetData;
+  liveSnapshot?: BranchAnalyticsSnapshot | null;
+  extensionReady?: boolean;
 }
 
-export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> = ({ sheet }) => {
+export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> = ({
+  sheet,
+  liveSnapshot = null,
+  extensionReady = false,
+}) => {
   const { language } = useI18n();
   const isAr = language === 'ar';
 
@@ -82,10 +96,46 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
   const [useManualPeriodDays, setUseManualPeriodDays] = useState<boolean>(false);
 
   // 3. Table Filtering & Sorting State
-  const [activeMovementTab, setActiveMovementTab] = useState<'all' | 'king' | 'fast' | 'medium' | 'slow' | 'restock'>('all');
+  const [activeMovementTab, setActiveMovementTab] = useState<
+    'all' | 'king' | 'fast' | 'medium' | 'slow' | 'restock' | 'regular' | 'bulk_spike' | 'new_recent' | 'stale_onetime'
+  >('all');
+  const [staleSubFilter, setStaleSubFilter] = useState<'all' | 'long_not_entered' | 'one_time'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [sortBy, setSortBy] = useState<'soldQty' | 'revenue' | 'profit' | 'margin' | 'suggestedOrder'>('soldQty');
   const [sortOrder, setSortOrder] = useState<'desc' | 'asc'>('desc');
+
+  // 3.5 Smart Dead Stock Protection & Stale/One-Time Exclusion Rules
+  const [recentArrivalDays, setRecentArrivalDays] = useState<number>(() => {
+    try { return Math.max(1, Number(localStorage.getItem('datasolu_inv_recent_days_v1')) || 30); } catch { return 30; }
+  });
+  const [staleNotEnteredDays, setStaleNotEnteredDays] = useState<number>(() => {
+    try { return Math.max(7, Number(localStorage.getItem('datasolu_inv_stale_days_v1')) || 120); } catch { return 120; }
+  });
+  const [excludeNewFromDeadStock, setExcludeNewFromDeadStock] = useState<boolean>(() => {
+    try { return localStorage.getItem('datasolu_inv_excl_new_dead_v1') !== 'false'; } catch { return true; }
+  });
+  const [excludeLongNotEntered, setExcludeLongNotEntered] = useState<boolean>(() => {
+    try { return localStorage.getItem('datasolu_inv_excl_long_v1') === 'true'; } catch { return false; }
+  });
+  const [excludeOneTimePurchase, setExcludeOneTimePurchase] = useState<boolean>(() => {
+    try { return localStorage.getItem('datasolu_inv_excl_onetime_v1') === 'true'; } catch { return false; }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('datasolu_inv_recent_days_v1', String(recentArrivalDays));
+      localStorage.setItem('datasolu_inv_stale_days_v1', String(staleNotEnteredDays));
+      localStorage.setItem('datasolu_inv_excl_new_dead_v1', String(excludeNewFromDeadStock));
+      localStorage.setItem('datasolu_inv_excl_long_v1', String(excludeLongNotEntered));
+      localStorage.setItem('datasolu_inv_excl_onetime_v1', String(excludeOneTimePurchase));
+    } catch {
+      // ignore
+    }
+  }, [recentArrivalDays, staleNotEnteredDays, excludeNewFromDeadStock, excludeLongNotEntered, excludeOneTimePurchase]);
+
+  // Single Item Movement Card Modal State
+  const [movementCardOpen, setMovementCardOpen] = useState<boolean>(false);
+  const [selectedCardItem, setSelectedCardItem] = useState<ProductAnalyticsItem | null>(null);
 
   // 4. Pagination State
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -113,7 +163,7 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
   // Reset to first page when filtering or sorting changes
   useEffect(() => {
     setCurrentPage(1);
-  }, [activeMovementTab, searchQuery, sortBy, sortOrder, categoryFilter]);
+  }, [activeMovementTab, staleSubFilter, searchQuery, sortBy, sortOrder, categoryFilter, excludeLongNotEntered, excludeOneTimePurchase]);
 
   // Re-detect mapping when sheet changes
   useEffect(() => {
@@ -124,6 +174,17 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
     setCategoryFilter('all');
     setUseManualPeriodDays(!detected.dateCol);
   }, [sheet]);
+
+  const snapshotProductsByName = useMemo(() => {
+    if (!liveSnapshot || !Array.isArray(liveSnapshot.products)) return undefined;
+    const map = new Map<string, JulebProductSnapshot>();
+    liveSnapshot.products.forEach((p) => {
+      if (p && p.name) {
+        map.set(p.name.trim().toLowerCase(), p);
+      }
+    });
+    return map;
+  }, [liveSnapshot]);
 
   // Run product & inventory analytics engine
   const analysis = useMemo(() => {
@@ -138,6 +199,11 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
         safetyStockPercent,
         defaultPeriodDays,
         useManualPeriodDays: useManualPeriodDays || !mapping.dateCol,
+        recentArrivalDays,
+        staleNotEnteredDays,
+        excludeLongNotEntered,
+        excludeOneTimePurchase,
+        snapshotProductsByName,
       },
       language
     );
@@ -151,10 +217,15 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
     safetyStockPercent,
     defaultPeriodDays,
     useManualPeriodDays,
+    recentArrivalDays,
+    staleNotEnteredDays,
+    excludeLongNotEntered,
+    excludeOneTimePurchase,
+    snapshotProductsByName,
     language,
   ]);
 
-  const { items, summary, categories, dateBounds } = analysis;
+  const { items, allItems, summary, categories, dateBounds } = analysis;
 
   // King items list (Fast moving + Highest profit)
   const kingItems = useMemo(() => {
@@ -172,7 +243,12 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
 
   // Filtered & Sorted items for main table
   const filteredItems = useMemo(() => {
-    return items
+    const sourceList =
+      activeMovementTab === 'new_recent' || activeMovementTab === 'stale_onetime'
+        ? allItems
+        : items;
+
+    return sourceList
       .filter((item) => {
         if (activeMovementTab === 'king' && !item.isKingItem) return false;
         if (activeMovementTab === 'fast' && item.movementSpeed !== 'fast') return false;
@@ -185,12 +261,22 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
         ) {
           return false;
         }
+        if (activeMovementTab === 'regular' && item.movementPattern !== 'regular') return false;
+        if (activeMovementTab === 'bulk_spike' && item.movementPattern !== 'bulk_spike') return false;
+        if (activeMovementTab === 'new_recent' && !item.isNewItem && !item.isRecentArrival) return false;
+        if (activeMovementTab === 'stale_onetime') {
+          if (staleSubFilter === 'long_not_entered' && !item.isLongNotEntered) return false;
+          if (staleSubFilter === 'one_time' && !item.isOneTimePurchase) return false;
+          if (staleSubFilter === 'all' && !item.isLongNotEntered && !item.isOneTimePurchase) return false;
+        }
 
         if (searchQuery.trim() !== '') {
           const q = searchQuery.toLowerCase();
           return (
             item.itemName.toLowerCase().includes(q) ||
-            item.category.toLowerCase().includes(q)
+            item.category.toLowerCase().includes(q) ||
+            (item.barcode && item.barcode.toLowerCase().includes(q)) ||
+            (item.defaultCode && item.defaultCode.toLowerCase().includes(q))
           );
         }
 
@@ -223,7 +309,7 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
         }
         return sortOrder === 'desc' ? valB - valA : valA - valB;
       });
-  }, [items, activeMovementTab, searchQuery, sortBy, sortOrder]);
+  }, [items, allItems, activeMovementTab, staleSubFilter, searchQuery, sortBy, sortOrder]);
 
   // Pagination calculations for main table
   const totalItems = filteredItems.length;
@@ -569,6 +655,18 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
                 {isAr ? 'يوم' : 'days'}
               </span>
             </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedCardItem(items[0] || allItems[0] || null);
+                setMovementCardOpen(true);
+              }}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm transition-all"
+            >
+              <Activity className="w-4 h-4" />
+              <span>{isAr ? 'حركة صنف معين' : 'Item Card'}</span>
+            </button>
 
             <button
               onClick={() => setShowMappingPanel(!showMappingPanel)}
@@ -1323,6 +1421,114 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
         </div>
       )}
 
+      {/* Smart Dead Stock Protection, Bulk-Spike & Stale/One-Time Exclusion Rules */}
+      <div className="bg-white dark:bg-slate-800/95 rounded-2xl p-4 sm:p-5 border border-slate-200 dark:border-slate-700 shadow-sm space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-5 h-5 text-emerald-500" />
+            <div>
+              <h3 className="text-xs sm:text-sm font-black text-slate-900 dark:text-white">
+                {isAr
+                  ? 'قواعد ذكية للرواكد والأصناف الجديدة والمنتظمة والمستبعدة'
+                  : 'Smart Rules: New Arrivals, Bulk Spikes & Stale Exclusions'}
+              </h3>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {isAr
+                  ? 'حماية الأصناف الجديدة والواصلة حديثاً من الظهور في الرواكد، واستبعاد وفلترة الأصناف التي لم تدخل منذ مدة أو اُشتريت مرة واحدة.'
+                  : 'Protect newly arrived SKUs from dead stock on long periods and optionally exclude/filter stale or one-time items.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
+            <span className="px-2.5 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+              📅 {isAr ? `منتظم: ${summary.regularPatternCount}` : `Regular: ${summary.regularPatternCount}`}
+            </span>
+            <span className="px-2.5 py-1 rounded-full bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+              ⚡ {isAr ? `دفعة كبيرة: ${summary.bulkSpikeCount}` : `Bulk Spike: ${summary.bulkSpikeCount}`}
+            </span>
+            <span className="px-2.5 py-1 rounded-full bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
+              🆕 {isAr ? `جديد/واصل قريب: ${summary.newOrRecentCount}` : `New/Recent: ${summary.newOrRecentCount}`}
+            </span>
+            <button
+              type="button"
+              onClick={() => setActiveMovementTab('stale_onetime')}
+              className="px-2.5 py-1 rounded-full bg-slate-100 hover:bg-slate-200 dark:bg-slate-900 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-600 cursor-pointer"
+            >
+              🕰️ {isAr ? `لم تدخل/مرة واحدة: ${summary.staleOrOneTimeCount}` : `Stale/One-time: ${summary.staleOrOneTimeCount}`}
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-slate-100 dark:border-slate-700/70">
+          {/* Rule 1: Protect New/Recent Arrivals from Dead Stock */}
+          <div className="p-3 rounded-xl bg-emerald-50/50 dark:bg-emerald-950/20 border border-emerald-200/80 dark:border-emerald-800/50 flex items-center justify-between gap-2">
+            <label className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={excludeNewFromDeadStock}
+                onChange={(e) => setExcludeNewFromDeadStock(e.target.checked)}
+                className="rounded text-emerald-600"
+              />
+              <span>{isAr ? 'استبعاد الجديد/الواصل قريب من الرواكد' : 'Exclude new/recent from dead stock'}</span>
+            </label>
+            <div className="flex items-center gap-1 text-[11px] font-bold text-slate-600 dark:text-slate-300 shrink-0">
+              <input
+                type="number"
+                min={1}
+                max={365}
+                value={recentArrivalDays}
+                onChange={(e) => setRecentArrivalDays(Math.max(1, Number(e.target.value) || 30))}
+                className="w-12 px-1.5 py-1 text-center rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-xs font-black"
+              />
+              <span>{isAr ? 'يوم' : 'd'}</span>
+            </div>
+          </div>
+
+          {/* Rule 2: Exclude Long Not Entered Items */}
+          <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 flex items-center justify-between gap-2">
+            <label className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={excludeLongNotEntered}
+                onChange={(e) => setExcludeLongNotEntered(e.target.checked)}
+                className="rounded text-indigo-600"
+              />
+              <span>{isAr ? 'استبعاد ما لم يدخل الفرع منذ' : 'Exclude not entered for'}</span>
+            </label>
+            <div className="flex items-center gap-1 text-[11px] font-bold text-slate-600 dark:text-slate-300 shrink-0">
+              <input
+                type="number"
+                min={7}
+                max={1095}
+                value={staleNotEnteredDays}
+                onChange={(e) => setStaleNotEnteredDays(Math.max(7, Number(e.target.value) || 120))}
+                className="w-14 px-1.5 py-1 text-center rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-xs font-black"
+              />
+              <span>{isAr ? 'يوم' : 'd'}</span>
+            </div>
+          </div>
+
+          {/* Rule 3: Exclude One-Time Purchase Items */}
+          <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 flex items-center justify-between gap-2">
+            <label className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={excludeOneTimePurchase}
+                onChange={(e) => setExcludeOneTimePurchase(e.target.checked)}
+                className="rounded text-indigo-600"
+              />
+              <span>{isAr ? 'استبعاد الأصناف المشتراة مرة واحدة فقط' : 'Exclude 1-time purchased items'}</span>
+            </label>
+            {summary.excludedCount > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300 text-[10px] font-black shrink-0">
+                {isAr ? `مستبعد: ${summary.excludedCount}` : `Excl: ${summary.excludedCount}`}
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
       {/* Executive Summary Cards for Products, Movement & Restock */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         {/* 1. King Items Card */}
@@ -1734,6 +1940,46 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
                   ? `تحتاج توفير (${summary.restockNeededCount})`
                   : `Needs Restock (${summary.restockNeededCount})`}
               </button>
+              <button
+                onClick={() => setActiveMovementTab('regular')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
+                  activeMovementTab === 'regular'
+                    ? 'bg-teal-600 text-white shadow-sm'
+                    : 'text-teal-700 dark:text-teal-300 hover:bg-teal-500/10'
+                }`}
+              >
+                {isAr ? `📅 سحب منتظم (${summary.regularPatternCount})` : `📅 Regular (${summary.regularPatternCount})`}
+              </button>
+              <button
+                onClick={() => setActiveMovementTab('bulk_spike')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
+                  activeMovementTab === 'bulk_spike'
+                    ? 'bg-amber-600 text-white shadow-sm'
+                    : 'text-amber-700 dark:text-amber-300 hover:bg-amber-500/10'
+                }`}
+              >
+                {isAr ? `⚡ دفعة كبيرة مرة واحدة (${summary.bulkSpikeCount})` : `⚡ Bulk Spike (${summary.bulkSpikeCount})`}
+              </button>
+              <button
+                onClick={() => setActiveMovementTab('new_recent')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
+                  activeMovementTab === 'new_recent'
+                    ? 'bg-sky-600 text-white shadow-sm'
+                    : 'text-sky-700 dark:text-sky-300 hover:bg-sky-500/10'
+                }`}
+              >
+                {isAr ? `🆕 جديد / واصل قريب (${summary.newOrRecentCount})` : `🆕 New/Recent (${summary.newOrRecentCount})`}
+              </button>
+              <button
+                onClick={() => setActiveMovementTab('stale_onetime')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
+                  activeMovementTab === 'stale_onetime'
+                    ? 'bg-purple-600 text-white shadow-sm'
+                    : 'text-purple-700 dark:text-purple-300 hover:bg-purple-500/10'
+                }`}
+              >
+                {isAr ? `🕰️ لم تدخل / مرة واحدة (${summary.staleOrOneTimeCount})` : `🕰️ Stale/1-Time (${summary.staleOrOneTimeCount})`}
+              </button>
             </div>
 
             {/* Right: Search and Quick Reorder Download */}
@@ -1764,6 +2010,48 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
               </div>
             </div>
           </div>
+
+          {activeMovementTab === 'stale_onetime' && (
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-700/70">
+              <span className="text-xs font-bold text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                <Clock className="w-3.5 h-3.5" />
+                {isAr ? 'عرض الأصناف المستبعدة/القديمة:' : 'Filter stale / one-time items:'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setStaleSubFilter('all')}
+                className={`px-3 py-1 rounded-lg text-xs font-bold ${
+                  staleSubFilter === 'all'
+                    ? 'bg-purple-600 text-white'
+                    : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {isAr ? `الكل (${summary.staleOrOneTimeCount})` : `All (${summary.staleOrOneTimeCount})`}
+              </button>
+              <button
+                type="button"
+                onClick={() => setStaleSubFilter('long_not_entered')}
+                className={`px-3 py-1 rounded-lg text-xs font-bold ${
+                  staleSubFilter === 'long_not_entered'
+                    ? 'bg-purple-600 text-white'
+                    : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {isAr ? `لم يدخل منذ >${staleNotEnteredDays} يوم (${summary.longNotEnteredCount})` : `Not entered >${staleNotEnteredDays}d (${summary.longNotEnteredCount})`}
+              </button>
+              <button
+                type="button"
+                onClick={() => setStaleSubFilter('one_time')}
+                className={`px-3 py-1 rounded-lg text-xs font-bold ${
+                  staleSubFilter === 'one_time'
+                    ? 'bg-purple-600 text-white'
+                    : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {isAr ? `اشتري مرة واحدة فقط (${summary.oneTimePurchaseCount})` : `Purchased once (${summary.oneTimePurchaseCount})`}
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Responsive Table */}
@@ -1835,17 +2123,71 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
 
                   {/* Item Name & Category */}
                   <td className="py-3.5 px-4 sticky start-0 bg-white dark:bg-slate-800 z-10">
-                    <div className="font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
-                      {item.isKingItem && <Crown className="w-4 h-4 text-amber-500 fill-amber-400 flex-shrink-0" />}
-                      <span>{item.itemName}</span>
-                    </div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                      {item.category} • {item.transactionsCount} {isAr ? 'عملية' : 'txns'}
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+                          {item.isKingItem && <Crown className="w-4 h-4 text-amber-500 fill-amber-400 flex-shrink-0" />}
+                          <span>{item.itemName}</span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          {item.category} • {item.transactionsCount} {isAr ? 'عملية' : 'txns'}
+                        </div>
+                        <div className="flex flex-wrap gap-1 mt-1">
+                          {item.isNewItem && (
+                            <span className="px-1.5 py-0.5 rounded bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300 text-[10px] font-extrabold">
+                              {isAr ? '🆕 جديد' : '🆕 New'}
+                            </span>
+                          )}
+                          {!item.isNewItem && item.isRecentArrival && (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 text-[10px] font-extrabold">
+                              {isAr ? `📦 وصل منذ ${item.daysSinceLastReceipt}ي` : `📦 ${item.daysSinceLastReceipt}d ago`}
+                            </span>
+                          )}
+                          {item.isOneTimePurchase && (
+                            <span className="px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 text-[10px] font-extrabold">
+                              {isAr ? '1× اشتري مرة' : '1× Purchased once'}
+                            </span>
+                          )}
+                          {item.isLongNotEntered && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300 text-[10px] font-bold">
+                              {isAr ? `🕰️ آخر دخول منذ ${item.daysSinceLastReceipt}ي` : `🕰️ ${item.daysSinceLastReceipt}d ago`}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedCardItem(item);
+                          setMovementCardOpen(true);
+                        }}
+                        className="px-2 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:hover:bg-indigo-900 text-indigo-700 dark:text-indigo-300 text-[10px] font-extrabold shrink-0 border border-indigo-200 dark:border-indigo-800"
+                        title={isAr ? 'عرض كارت حركة الصنف باليوم' : 'Open item movement card'}
+                      >
+                        📊 {isAr ? 'حركة' : 'Card'}
+                      </button>
                     </div>
                   </td>
 
                   {/* Movement Speed & King Badge */}
-                  <td className="py-3.5 px-4">{renderMovementBadge(item.movementSpeed, item.isKingItem)}</td>
+                  <td className="py-3.5 px-4 space-y-1">
+                    <div>{renderMovementBadge(item.movementSpeed, item.isKingItem)}</div>
+                    {item.movementPattern === 'regular' && (
+                      <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 text-[10px] font-bold border border-teal-200 dark:border-teal-800">
+                        📅 {isAr ? `سحب منتظم (${item.activeSaleDays} يوم)` : `Regular (${item.activeSaleDays}d)`}
+                      </div>
+                    )}
+                    {item.movementPattern === 'bulk_spike' && (
+                      <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 text-[10px] font-bold border border-amber-300 dark:border-amber-800">
+                        <Zap className="w-3 h-3" />
+                        <span>
+                          {isAr
+                            ? `دفعة واحدة: ${item.maxSingleDayQty} (${item.maxDaySharePercent}%)${item.maxSingleDayDate ? ` • ${item.maxSingleDayDate}` : ''}`
+                            : `Bulk: ${item.maxSingleDayQty} (${item.maxDaySharePercent}%)`}
+                        </span>
+                      </div>
+                    )}
+                  </td>
 
                   {/* Sold Quantity & Share */}
                   <td className="py-3.5 px-4">
@@ -2194,13 +2536,27 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
         };
 
         // ENHANCEMENT 5: DEAD STOCK CAPITAL LOCK & PROMOTIONAL LIQUIDATION ADVISOR
+        const protectedNewItemsCount = excludeNewFromDeadStock
+          ? items.filter(
+              (it) =>
+                (it.isNewItem || it.isRecentArrival) &&
+                (it.movementSpeed === 'slow' ||
+                  it.restockUrgency === 'overstock' ||
+                  (it.daysOfInventoryLeft != null && it.daysOfInventoryLeft > 90))
+            ).length
+          : 0;
+
         const deadStockCandidates = items
-          .filter(
-            (it) =>
+          .filter((it) => {
+            if (excludeNewFromDeadStock && (it.isNewItem || it.isRecentArrival)) {
+              return false;
+            }
+            return (
               it.movementSpeed === 'slow' ||
               it.restockUrgency === 'overstock' ||
               (it.daysOfInventoryLeft != null && it.daysOfInventoryLeft > 90)
-          )
+            );
+          })
           .map((it) => {
             const stockUnits: number =
               it.currentStock != null && it.currentStock > 0
@@ -2466,6 +2822,16 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
                         ? 'يحسب السيولة النقدية المجمدة في الأصناف بطيئة الحركة ويقترح نسبة خصم ترويجي لتحرير السيولة بدون خسارة.'
                         : 'Calculates capital locked in slow-moving stock and recommends a safe promotional discount to free cash without loss.'}
                     </p>
+                    {protectedNewItemsCount > 0 && (
+                      <div className="inline-flex items-center gap-1 mt-1 px-2.5 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        <span>
+                          {isAr
+                            ? `تم استبعاد ${protectedNewItemsCount} صنف جديد / واصل قريب تلقائياً من الرواكد`
+                            : `Protected ${protectedNewItemsCount} new/recently arrived SKUs from dead stock`}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -2576,6 +2942,14 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
           </div>
         );
       })()}
+
+      <ItemMovementCardModal
+        open={movementCardOpen}
+        onClose={() => setMovementCardOpen(false)}
+        initialItem={selectedCardItem}
+        allItems={allItems}
+        extensionReady={extensionReady}
+      />
     </div>
   );
 };

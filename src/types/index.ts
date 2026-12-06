@@ -1,6 +1,6 @@
 export type Language = 'ar' | 'en';
 export type Theme = 'light' | 'dark';
-export type AppMode = 'home' | 'sales' | 'inventory' | 'stocks';
+export type AppMode = 'home' | 'sales' | 'inventory' | 'stocks' | 'guide';
 
 export interface SalesColumnMapping {
   revenueCol: string;
@@ -149,6 +149,15 @@ export interface TimeComparisonPeriod {
 
 export type ItemMovementSpeed = 'fast' | 'medium' | 'slow';
 export type RestockUrgency = 'critical' | 'needed' | 'sufficient' | 'overstock';
+export type MovementPattern = 'regular' | 'bulk_spike' | 'sporadic' | 'no_sales';
+
+export interface DailyItemSalePoint {
+  date: string;
+  qty: number;
+  revenue: number;
+  cost?: number;
+  txCount: number;
+}
 
 export interface ProductColumnMapping {
   itemNameCol: string;
@@ -161,10 +170,18 @@ export interface ProductColumnMapping {
   costType?: 'total' | 'unit_cost'; // 'total' = Total cost, 'unit_cost' = Unit cost price * Sold Quantity
   profitCol: string;
   dateCol: string;
+  firstReceiptDateCol?: string;
+  lastReceiptDateCol?: string;
+  receiptCountCol?: string;
+  productCreatedDateCol?: string;
+  barcodeCol?: string;
 }
 
 export interface ProductAnalyticsItem {
   id: string;
+  productId?: number;
+  barcode?: string;
+  defaultCode?: string;
   itemName: string;
   category: string;
   soldQty: number;
@@ -186,6 +203,25 @@ export interface ProductAnalyticsItem {
   restockUrgency: RestockUrgency;
   suggestedOrderQty: number;
   transactionsCount: number;
+  dailySales: DailyItemSalePoint[];
+  activeSaleDays: number;
+  maxSingleDayQty: number;
+  maxSingleDayDate: string | null;
+  maxDaySharePercent: number;
+  effectiveActiveDays: number;
+  regularityScore: number;
+  movementPattern: MovementPattern;
+  firstReceiptDate: string | null;
+  lastReceiptDate: string | null;
+  productCreatedDate: string | null;
+  receiptCount: number | null;
+  totalReceivedQty: number | null;
+  daysInBranch: number | null;
+  daysSinceLastReceipt: number | null;
+  isNewItem: boolean;
+  isRecentArrival: boolean;
+  isLongNotEntered: boolean;
+  isOneTimePurchase: boolean;
 }
 
 export interface ProductAnalyticsSummary {
@@ -205,6 +241,133 @@ export interface ProductAnalyticsSummary {
   estimatedRestockCost: number;
   topKingItem: ProductAnalyticsItem | null;
   topSellingItem: ProductAnalyticsItem | null;
+  regularPatternCount: number;
+  bulkSpikeCount: number;
+  newOrRecentCount: number;
+  staleOrOneTimeCount: number;
+  longNotEnteredCount: number;
+  oneTimePurchaseCount: number;
+  excludedCount: number;
+}
+
+export interface JulebProductSnapshot {
+  id: number;
+  name: string;
+  code?: string;
+  barcode?: string;
+  category?: string;
+  salePrice: number;
+  costPrice: number;
+  onHand: number;
+  available?: number;
+  createdDate?: string | null;
+  firstReceiptDate?: string | null;
+  lastReceiptDate?: string | null;
+  receiptCount?: number;
+  totalReceivedQty?: number;
+}
+
+export interface JulebDailySaleSnapshotRow {
+  p: number;
+  d: string;
+  q: number;
+  r: number;
+  c?: number;
+  n?: number;
+}
+
+export interface JulebDailyBranchTotalRow {
+  date: string;
+  orders: number;
+  revenue: number;
+}
+
+export interface BranchAnalyticsSnapshot {
+  version?: number;
+  updatedAt?: number;
+  syncedAt?: number;
+  syncedAtIso?: string;
+  branchName?: string;
+  periodDays: number;
+  lookbackReceiptDays?: number;
+  startDate?: string;
+  endDate?: string;
+  branch?: {
+    name?: string;
+    configName?: string;
+    warehouseId?: number | null;
+    locationId?: number | null;
+    branchConfigIds?: number[];
+  };
+  currencySymbol?: string;
+  productsCount?: number;
+  dailySalesCount?: number;
+  products: JulebProductSnapshot[];
+  dailyItemSales: JulebDailySaleSnapshotRow[];
+  dailyBranchTotals?: JulebDailyBranchTotalRow[];
+}
+
+export interface ItemMovementLedgerEntry {
+  id: number | string;
+  date: string;
+  dateTime?: string;
+  kind: 'purchase_in' | 'transfer_in' | 'customer_return' | 'sale_out' | 'transfer_out' | 'supplier_return' | 'inventory_adj' | 'adjustment';
+  kindLabel: string;
+  reference?: string;
+  counterparty?: string;
+  qtyIn: number;
+  qtyOut: number;
+  balanceAfter: number;
+}
+
+export interface ItemMovementCardData {
+  productId?: number;
+  productName: string;
+  code?: string;
+  barcode?: string;
+  category?: string;
+  branchName?: string;
+  currentStock: number;
+  salePrice?: number;
+  costPrice?: number;
+  createdDate?: string | null;
+  daysBack: number;
+  totalIn: number;
+  totalOut: number;
+  firstReceiptDate: string | null;
+  lastReceiptDate: string | null;
+  receiptCount: number;
+  activeOutDays: number;
+  maxSingleDayOut: number;
+  maxSingleDayDate: string | null;
+  entries: ItemMovementLedgerEntry[];
+  dailySeries: { date: string; qtyIn: number; qtyOut: number }[];
+  source?: 'juleb_live' | 'local_snapshot';
+}
+
+export interface UnifiedServerStatus {
+  syncOnline: boolean;
+  printOnline: boolean;
+  extensionReady: boolean;
+  extensionVersion: string | null;
+  runningVersion: string | null;
+  isUnified: boolean;
+  analyticsBridge: boolean;
+  printerName: string;
+  baseUrl: string;
+}
+
+export interface UnifiedServerUpdateInfo {
+  updateAvailable: boolean;
+  extensionUpdateAvailable: boolean;
+  runningVersion: string | null;
+  latestVersion: string;
+  runningExtensionVersion: string | null;
+  latestExtensionVersion: string;
+  downloadUrl: string;
+  extensionDownloadUrl: string;
+  changelog: string;
+  missingAnalyticsBridge: boolean;
 }
 
 // ============================================================================

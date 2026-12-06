@@ -11,9 +11,10 @@ import {
   CandlestickChart,
   X,
   CheckCircle2,
+  Server,
 } from 'lucide-react';
 import { useI18n } from '../locales/i18nContext';
-import { AppMode } from '../types';
+import { AppMode, UnifiedServerStatus } from '../types';
 import { APP_VERSION, APP_LAST_UPDATED, VERSION_CHANGELOG } from '../constants/version';
 import { ThemePicker } from './ui/ThemePicker';
 
@@ -26,6 +27,8 @@ interface NavbarProps {
   hasData: boolean;
   activeTab: string;
   setActiveTab: (tab: string) => void;
+  serverStatus?: UnifiedServerStatus;
+  branchName?: string;
 }
 
 /** Workspaces registry — add a new analytics type here and it appears in desktop + mobile nav. */
@@ -34,6 +37,7 @@ const useWorkspaces = (isAr: boolean) => [
   { mode: 'sales' as AppMode, tab: 'dashboard', label: isAr ? 'المبيعات' : 'Sales', short: isAr ? 'المبيعات' : 'Sales', Icon: TrendingUp },
   { mode: 'inventory' as AppMode, tab: 'inventory_main', label: isAr ? 'المخزون' : 'Inventory', short: isAr ? 'المخزون' : 'Inventory', Icon: Package },
   { mode: 'stocks' as AppMode, tab: 'stocks_overview', label: isAr ? 'الأسهم' : 'Stocks', short: isAr ? 'الأسهم' : 'Stocks', Icon: CandlestickChart },
+  { mode: 'guide' as AppMode, tab: '', label: isAr ? 'دليل السيرفر' : 'Setup Guide', short: isAr ? 'السيرفر' : 'Guide', Icon: Server },
 ];
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -44,6 +48,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   hasData,
   activeTab,
   setActiveTab,
+  serverStatus,
+  branchName,
 }) => {
   const { language, toggleLanguage, theme, toggleTheme, t } = useI18n();
   const isAr = language === 'ar';
@@ -83,7 +89,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   const navItems =
     appMode === 'inventory' ? inventoryNavItems : appMode === 'stocks' ? stocksNavItems : salesNavItems;
 
-  const showSubNav = appMode !== 'home' && (hasData || appMode === 'stocks');
+  const showSubNav = appMode !== 'home' && appMode !== 'guide' && (hasData || appMode === 'stocks');
 
   const iconBtn =
     'p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-colors';
@@ -129,7 +135,35 @@ export const Navbar: React.FC<NavbarProps> = ({
 
             {/* Actions */}
             <div className="flex items-center gap-1.5 sm:gap-2">
-              {appMode !== 'home' && appMode !== 'stocks' && hasData && (
+              <button
+                type="button"
+                onClick={() => goTo('guide', '')}
+                className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold border transition-colors ${
+                  serverStatus?.syncOnline
+                    ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300'
+                }`}
+                title={isAr ? 'حالة السيرفر الموحّد وربط جوليب — اضغط لفتح التعليمات' : 'Unified Server Status — Open Setup Guide'}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    serverStatus?.syncOnline ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'
+                  }`}
+                />
+                <span>
+                  {serverStatus?.syncOnline
+                    ? branchName
+                      ? `${branchName} (v${serverStatus.runningVersion || '3.4.0'})`
+                      : isAr
+                      ? `متصل v${serverStatus.runningVersion || '3.4.0'}`
+                      : `Online v${serverStatus.runningVersion || '3.4.0'}`
+                    : isAr
+                    ? 'السيرفر مغلق (التعليمات)'
+                    : 'Server Offline'}
+                </span>
+              </button>
+
+              {appMode !== 'home' && appMode !== 'stocks' && appMode !== 'guide' && hasData && (
                 <button
                   onClick={onUploadClick}
                   className="hidden lg:flex items-center gap-1.5 text-xs font-bold px-3 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors"
@@ -140,7 +174,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 </button>
               )}
 
-              {appMode !== 'home' && (hasData || appMode === 'stocks') && (
+              {appMode !== 'home' && appMode !== 'guide' && (hasData || appMode === 'stocks') && (
                 <button
                   onClick={onExportPdf}
                   className="flex items-center gap-1.5 text-xs font-bold px-3 py-2 rounded-lg bg-brand-600 hover:bg-brand-700 text-white shadow-sm transition-all"
@@ -190,7 +224,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
       {/* Mobile bottom navigation — switch workspace from anywhere */}
       <nav className="md:hidden fixed bottom-0 inset-x-0 z-50 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 pb-[env(safe-area-inset-bottom)]">
-        <div className="grid grid-cols-4">
+        <div className="grid grid-cols-5">
           {workspaces.map(({ mode, tab, short, Icon }) => (
             <button
               key={mode}
