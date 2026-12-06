@@ -723,7 +723,7 @@ export const autoDetectProductMapping = (columns: ColumnInfo[]): ProductColumnMa
       'date',
       []
     ) ||
-    columns.find((c) => c.type === 'date' && !/دخول|إنشاء|receipt|entry|created/i.test(c.name))?.name ||
+    columns.find((c) => c.type === 'date' && !/دخول|إنشاء|آخر بيع|receipt|entry|created|last sale/i.test(c.name))?.name ||
     columns.find((c) => c.type === 'date')?.name ||
     '';
 
@@ -739,6 +739,12 @@ export const autoDetectProductMapping = (columns: ColumnInfo[]): ProductColumnMa
     [dateCol, firstReceiptDateCol]
   );
 
+  const lastSaleDateCol = findCol(
+    ['تاريخ آخر بيع', 'آخر بيع', 'last sale', 'last sold'],
+    undefined,
+    [dateCol, firstReceiptDateCol, lastReceiptDateCol]
+  );
+
   const receiptCountCol = findCol(
     ['عدد مرات الشراء', 'عدد التوريدات', 'مرات الشراء', 'receipt count', 'purchase count'],
     'number',
@@ -748,7 +754,7 @@ export const autoDetectProductMapping = (columns: ColumnInfo[]): ProductColumnMa
   const productCreatedDateCol = findCol(
     ['تاريخ الإنشاء', 'تاريخ الإضافة', 'created date', 'create_date'],
     undefined,
-    [dateCol, firstReceiptDateCol, lastReceiptDateCol]
+    [dateCol, firstReceiptDateCol, lastReceiptDateCol, lastSaleDateCol]
   );
 
   const barcodeCol = findCol(
@@ -773,6 +779,7 @@ export const autoDetectProductMapping = (columns: ColumnInfo[]): ProductColumnMa
     dateCol,
     firstReceiptDateCol,
     lastReceiptDateCol,
+    lastSaleDateCol,
     receiptCountCol,
     productCreatedDateCol,
     barcodeCol,
@@ -923,6 +930,7 @@ export const analyzeProductsAndInventory = (
       dailyMap: Map<string, DailyItemSalePoint>;
       firstReceiptDate: string | null;
       lastReceiptDate: string | null;
+      lastSaleDateFromCol: string | null;
       productCreatedDate: string | null;
       receiptCount: number | null;
       barcode: string;
@@ -987,6 +995,7 @@ export const analyzeProductsAndInventory = (
     const rowDateIso = mapping.dateCol ? toIsoDateStr(row[mapping.dateCol]) : null;
     const firstRecIso = mapping.firstReceiptDateCol ? toIsoDateStr(row[mapping.firstReceiptDateCol]) : null;
     const lastRecIso = mapping.lastReceiptDateCol ? toIsoDateStr(row[mapping.lastReceiptDateCol]) : null;
+    const lastSaleColIso = mapping.lastSaleDateCol ? toIsoDateStr(row[mapping.lastSaleDateCol]) : null;
     const createdIso = mapping.productCreatedDateCol ? toIsoDateStr(row[mapping.productCreatedDateCol]) : null;
     const recCntRaw = mapping.receiptCountCol && row[mapping.receiptCountCol] !== null && row[mapping.receiptCountCol] !== undefined && row[mapping.receiptCountCol] !== ''
       ? parseCleanNumber(row[mapping.receiptCountCol])
@@ -1008,6 +1017,7 @@ export const analyzeProductsAndInventory = (
         dailyMap: new Map(),
         firstReceiptDate: firstRecIso,
         lastReceiptDate: lastRecIso,
+        lastSaleDateFromCol: lastSaleColIso,
         productCreatedDate: createdIso,
         receiptCount: recCntRaw,
         barcode: rowBarcode,
@@ -1029,6 +1039,9 @@ export const analyzeProductsAndInventory = (
     }
     if (lastRecIso && (!entry.lastReceiptDate || lastRecIso > entry.lastReceiptDate)) {
       entry.lastReceiptDate = lastRecIso;
+    }
+    if (lastSaleColIso && (!entry.lastSaleDateFromCol || lastSaleColIso > entry.lastSaleDateFromCol)) {
+      entry.lastSaleDateFromCol = lastSaleColIso;
     }
     if (createdIso && !entry.productCreatedDate) {
       entry.productCreatedDate = createdIso;
@@ -1107,10 +1120,19 @@ export const analyzeProductsAndInventory = (
     const isKingItem = kingSet.has(raw.itemName);
     const kingRank = kingSet.get(raw.itemName);
 
+    const snapProd = options.snapshotProductsByName?.get(raw.itemName.trim().toLowerCase());
     const dailyRunRate = analyzedDaysCount > 0 ? raw.soldQty / analyzedDaysCount : 0;
-    const unitPrice = raw.soldQty > 0 ? raw.revenue / raw.soldQty : 0;
-    const unitProfit = raw.soldQty > 0 ? raw.profit / raw.soldQty : 0;
-    const profitMarginPercent = raw.revenue > 0 ? Math.round((raw.profit / raw.revenue) * 1000) / 10 : 0;
+    const unitPrice = raw.soldQty > 0 ? raw.revenue / raw.soldQty : (snapProd?.salePrice ?? 0);
+    const unitCost =
+      raw.soldQty > 0 && raw.cost > 0
+        ? raw.cost / raw.soldQty
+        : snapProd && snapProd.costPrice > 0
+        ? snapProd.costPrice
+        : unitPrice > 0
+        ? unitPrice * 0.72
+        : 0;
+    const unitProfit = raw.soldQty > 0 ? raw.profit / raw.soldQty : Math.max(0, unitPrice - unitCost);
+    const profitMarginPercent = raw.revenue > 0 ? Math.round((raw.profit / raw.revenue) * 1000) / 10 : (unitPrice > 0 ? Math.round(((unitPrice - unitCost) / unitPrice) * 1000) / 10 : 0);
 
     // Daily Movement Pattern (Regular vs Bulk Spike vs Sporadic)
     const dailySales = Array.from(raw.dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date));
@@ -1159,16 +1181,30 @@ export const analyzeProductsAndInventory = (
     }
 
     // Lifecycle & Receipt Metadata (from mapped columns or Juleb snapshot enrichment)
-    const snapProd = options.snapshotProductsByName?.get(raw.itemName.trim().toLowerCase());
     const firstReceiptDate = raw.firstReceiptDate || snapProd?.firstReceiptDate || null;
     const lastReceiptDate = raw.lastReceiptDate || snapProd?.lastReceiptDate || null;
     const productCreatedDate = raw.productCreatedDate || snapProd?.createdDate || null;
     const receiptCount = raw.receiptCount !== null ? raw.receiptCount : (snapProd?.receiptCount ?? null);
     const totalReceivedQty = snapProd?.totalReceivedQty ?? null;
 
+    let lastSaleFromDaily: string | null = null;
+    dailySales.forEach((d) => {
+      if (d.qty > 0 && (!lastSaleFromDaily || d.date > lastSaleFromDaily)) {
+        lastSaleFromDaily = d.date;
+      }
+    });
+    const lastSaleCandidates = [lastSaleFromDaily, raw.lastSaleDateFromCol, snapProd?.lastSaleDate || null].filter(Boolean) as string[];
+    const lastSaleDate = lastSaleCandidates.length > 0 ? lastSaleCandidates.sort().reverse()[0] : null;
+    const neverSoldInHistory = !lastSaleDate && raw.soldQty <= 0;
+
     const earliestAnchor = firstReceiptDate || productCreatedDate;
     const daysInBranch = daysBetweenIsoDates(earliestAnchor, refDateIso);
     const daysSinceLastReceipt = daysBetweenIsoDates(lastReceiptDate, refDateIso);
+    const daysSinceLastSale = lastSaleDate
+      ? daysBetweenIsoDates(lastSaleDate, refDateIso)
+      : earliestAnchor
+      ? daysBetweenIsoDates(earliestAnchor, refDateIso)
+      : analyzedDaysCount;
 
     const isNewItem = Boolean(
       (firstReceiptDate && (daysBetweenIsoDates(firstReceiptDate, refDateIso) ?? 9999) <= recentArrivalDays) ||
@@ -1239,6 +1275,7 @@ export const analyzeProductsAndInventory = (
       profit: Math.round(raw.profit * 100) / 100,
       profitMarginPercent,
       unitPrice: Math.round(unitPrice * 100) / 100,
+      unitCost: Math.round(unitCost * 100) / 100,
       unitProfit: Math.round(unitProfit * 100) / 100,
       dailyRunRate: Math.round(dailyRunRate * 100) / 100,
       daysOfInventoryLeft,
@@ -1261,11 +1298,14 @@ export const analyzeProductsAndInventory = (
       movementPattern,
       firstReceiptDate,
       lastReceiptDate,
+      lastSaleDate,
       productCreatedDate,
       receiptCount,
       totalReceivedQty,
       daysInBranch,
       daysSinceLastReceipt,
+      daysSinceLastSale,
+      neverSoldInHistory,
       isNewItem,
       isRecentArrival,
       isLongNotEntered,

@@ -74,6 +74,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
   const inventoryNavItems = [
     { id: 'inventory_main', label: isAr ? 'تحليل الأصناف والتوريد' : 'Items & Restock' },
+    { id: 'inventory_deadstock', label: isAr ? 'صفحة الرواكد وتفاصيلها' : 'Dead Stock Details' },
     { id: 'pivot', label: t.nav.pivot },
     { id: 'table', label: t.nav.dataViewer },
   ];

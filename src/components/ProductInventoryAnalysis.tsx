@@ -69,12 +69,14 @@ interface ProductInventoryAnalysisProps {
   sheet: SheetData;
   liveSnapshot?: BranchAnalyticsSnapshot | null;
   extensionReady?: boolean;
+  onOpenDeadStockPage?: () => void;
 }
 
 export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> = ({
   sheet,
   liveSnapshot = null,
   extensionReady = false,
+  onOpenDeadStockPage,
 }) => {
   const { language } = useI18n();
   const isAr = language === 'ar';
@@ -667,6 +669,17 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
               <Activity className="w-4 h-4" />
               <span>{isAr ? 'حركة صنف معين' : 'Item Card'}</span>
             </button>
+
+            {onOpenDeadStockPage && (
+              <button
+                type="button"
+                onClick={onOpenDeadStockPage}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black shadow-sm transition-all"
+              >
+                <Snowflake className="w-4 h-4" />
+                <span>{isAr ? 'صفحة الرواكد وتفاصيلها' : 'Dead Stock Page'}</span>
+              </button>
+            )}
 
             <button
               onClick={() => setShowMappingPanel(!showMappingPanel)}
@@ -2835,18 +2848,31 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
                   </div>
                 </div>
 
-                {deadStockCandidates.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleExportDeadStockPromo}
-                    className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black flex items-center gap-1.5 shadow-sm"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>
-                      {isAr ? 'تصدير عروض تصفية الرواكد (Excel)' : 'Export Promo Plan'}
-                    </span>
-                  </button>
-                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  {onOpenDeadStockPage && (
+                    <button
+                      type="button"
+                      onClick={onOpenDeadStockPage}
+                      className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-slate-700 dark:hover:bg-slate-600 text-white text-xs font-black flex items-center gap-1.5 shadow-sm"
+                    >
+                      <Snowflake className="w-4 h-4 text-amber-400" />
+                      <span>{isAr ? 'فتح صفحة الرواكد الكاملة' : 'Full Dead Stock Page'}</span>
+                    </button>
+                  )}
+
+                  {deadStockCandidates.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleExportDeadStockPromo}
+                      className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black flex items-center gap-1.5 shadow-sm"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>
+                        {isAr ? 'تصدير عروض تصفية الرواكد (Excel)' : 'Export Promo Plan'}
+                      </span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

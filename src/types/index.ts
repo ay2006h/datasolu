@@ -172,6 +172,7 @@ export interface ProductColumnMapping {
   dateCol: string;
   firstReceiptDateCol?: string;
   lastReceiptDateCol?: string;
+  lastSaleDateCol?: string;
   receiptCountCol?: string;
   productCreatedDateCol?: string;
   barcodeCol?: string;
@@ -191,6 +192,7 @@ export interface ProductAnalyticsItem {
   profit: number;
   profitMarginPercent: number;
   unitPrice: number;
+  unitCost: number;
   unitProfit: number;
   dailyRunRate: number;
   daysOfInventoryLeft: number | null;
@@ -213,11 +215,14 @@ export interface ProductAnalyticsItem {
   movementPattern: MovementPattern;
   firstReceiptDate: string | null;
   lastReceiptDate: string | null;
+  lastSaleDate: string | null;
   productCreatedDate: string | null;
   receiptCount: number | null;
   totalReceivedQty: number | null;
   daysInBranch: number | null;
   daysSinceLastReceipt: number | null;
+  daysSinceLastSale: number | null;
+  neverSoldInHistory: boolean;
   isNewItem: boolean;
   isRecentArrival: boolean;
   isLongNotEntered: boolean;
@@ -263,6 +268,7 @@ export interface JulebProductSnapshot {
   createdDate?: string | null;
   firstReceiptDate?: string | null;
   lastReceiptDate?: string | null;
+  lastSaleDate?: string | null;
   receiptCount?: number;
   totalReceivedQty?: number;
 }

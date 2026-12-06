@@ -14,6 +14,7 @@ import { SalesMappingAndSwot } from './components/SalesMappingAndSwot';
 import { SalesTargetAndComparisonPanel } from './components/SalesTargetAndComparisonPanel';
 import { StockMarketAnalysis } from './components/StockMarketAnalysis';
 import { ServerGuidePage } from './components/ServerGuidePage';
+import { DeadStockAnalysisPage } from './components/DeadStockAnalysisPage';
 import { useI18n } from './locales/i18nContext';
 import {
   AppMode,
@@ -1338,6 +1339,19 @@ export const App: React.FC = () => {
                       sheet={activeInventorySheet}
                       liveSnapshot={liveSnapshot}
                       extensionReady={serverStatus.extensionReady}
+                      onOpenDeadStockPage={() => setActiveTab('inventory_deadstock')}
+                    />
+                  </section>
+                )}
+
+                {/* 1.5 Dedicated Dead Stock & Details Page */}
+                {activeTab === 'inventory_deadstock' && (
+                  <section>
+                    <DeadStockAnalysisPage
+                      sheet={activeInventorySheet}
+                      liveSnapshot={liveSnapshot}
+                      extensionReady={serverStatus.extensionReady}
+                      onBackToInventory={() => setActiveTab('inventory_main')}
                     />
                   </section>
                 )}

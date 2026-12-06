@@ -1,5 +1,5 @@
-export const APP_VERSION = 'v3.0.0';
-export const APP_VERSION_NUMBER = '3.0.0';
+export const APP_VERSION = 'v3.1.0';
+export const APP_VERSION_NUMBER = '3.1.0';
 export const APP_LAST_UPDATED = '2026-12-06';
 
 export interface VersionChangelogItem {
@@ -12,6 +12,22 @@ export interface VersionChangelogItem {
 }
 
 export const VERSION_CHANGELOG: VersionChangelogItem[] = [
+  {
+    version: 'v3.1.0',
+    date: '2026-12-06',
+    titleAr: 'صفحة الرواكد وتفاصيلها حسب عدد أيام عدم البيع بناءً على بيانات جوليب الفعلية',
+    titleEn: 'Dedicated Dead Stock Page by Exact Unsold Days from Live Juleb Data',
+    highlightsAr: [
+      'إضافة تبويب مخصص «صفحة الرواكد وتفاصيلها» داخل قسم المخزون مع تحديد حد أيام عدم البيع (15، 30، 45، 60، 90، 120، 180، 365 يوم أو مخصص).',
+      'سحب تاريخ آخر بيعة فعلي لكل صنف متوفر بالمخزن من جوليب (الإضافة v2.4.1) لحساب أيام التوقف بدقة.',
+      'بطاقات ورسوم بيانية لتوزيع السيولة المجمدة حسب فترات التوقف والأقسام، وجدول تفصيلي مع كارت الحركة وتصدير Excel.',
+    ],
+    highlightsEn: [
+      'Dedicated Dead Stock Details page under Inventory with preset and custom unsold-days thresholds.',
+      'Exact lastSaleDate extraction for all stocked items from Juleb via Extension v2.4.1.',
+      'Aging bucket breakdown, locked-capital charts, per-item movement cards, and full Excel export.',
+    ],
+  },
   {
     version: 'v3.0.0',
     date: '2026-12-06',

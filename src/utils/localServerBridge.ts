@@ -11,7 +11,7 @@ import {
 import { analyzeColumns } from './excelParser';
 
 export const EXPECTED_SERVER_VERSION = '3.4.0';
-export const EXPECTED_EXTENSION_VERSION = '2.4.0';
+export const EXPECTED_EXTENSION_VERSION = '2.4.1';
 
 const LOCAL_SYNC_ENDPOINTS = ['http://127.0.0.1:8080', 'http://localhost:8080'];
 const LOCAL_PRINT_ENDPOINTS = ['http://127.0.0.1:9123', 'http://localhost:9123'];
@@ -459,6 +459,7 @@ export function buildWorkbooksFromSnapshot(
   const colStatus = isAr ? 'حالة الطلب' : 'Status';
   const colFirstIn = isAr ? 'تاريخ أول دخول' : 'First Entry Date';
   const colLastIn = isAr ? 'تاريخ آخر دخول' : 'Last Entry Date';
+  const colLastSale = isAr ? 'تاريخ آخر بيع' : 'Last Sale Date';
   const colRecCount = isAr ? 'عدد مرات الشراء' : 'Purchase Count';
   const colCreated = isAr ? 'تاريخ الإنشاء' : 'Created Date';
 
@@ -509,6 +510,7 @@ export function buildWorkbooksFromSnapshot(
       [colProfit]: profit,
       [colFirstIn]: p?.firstReceiptDate || '',
       [colLastIn]: p?.lastReceiptDate || '',
+      [colLastSale]: p?.lastSaleDate || s.d || '',
       [colRecCount]: p?.receiptCount ?? 0,
       [colCreated]: p?.createdDate || '',
     });
@@ -528,10 +530,11 @@ export function buildWorkbooksFromSnapshot(
       [colRev]: 0,
       [colCost]: 0,
       [colProfit]: 0,
-      [colFirstIn]: p.firstReceiptDate || '',
-      [colLastIn]: p.lastReceiptDate || '',
-      [colRecCount]: p.receiptCount ?? 0,
-      [colCreated]: p.createdDate || '',
+      [colFirstIn]: p?.firstReceiptDate || '',
+      [colLastIn]: p?.lastReceiptDate || '',
+      [colLastSale]: p?.lastSaleDate || '',
+      [colRecCount]: p?.receiptCount ?? 0,
+      [colCreated]: p?.createdDate || '',
     });
   }
 
