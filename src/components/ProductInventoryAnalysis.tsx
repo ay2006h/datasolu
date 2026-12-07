@@ -49,6 +49,7 @@ import {
   ItemMovementSpeed,
   RestockUrgency,
   BranchAnalyticsSnapshot,
+  ItemMovementCardData,
   JulebProductSnapshot,
 } from '../types';
 import { ItemMovementCardModal } from './ItemMovementCardModal';
@@ -135,9 +136,26 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
     }
   }, [recentArrivalDays, staleNotEnteredDays, excludeNewFromDeadStock, excludeLongNotEntered, excludeOneTimePurchase]);
 
-  // Single Item Movement Card Modal State
+  // Single Item Movement Card Modal State + Live Receipt Date Overrides
   const [movementCardOpen, setMovementCardOpen] = useState<boolean>(false);
   const [selectedCardItem, setSelectedCardItem] = useState<ProductAnalyticsItem | null>(null);
+  const [liveReceiptOverrides, setLiveReceiptOverrides] = useState<
+    Record<string, { firstReceiptDate: string | null; lastReceiptDate: string | null; receiptCount: number }>
+  >({});
+
+  const handleCardLoaded = (card: ItemMovementCardData) => {
+    if (!card || (!card.lastReceiptDate && !card.firstReceiptDate)) return;
+    const key = (card.productName || '').trim().toLowerCase();
+    if (!key) return;
+    setLiveReceiptOverrides((prev) => ({
+      ...prev,
+      [key]: {
+        firstReceiptDate: card.firstReceiptDate,
+        lastReceiptDate: card.lastReceiptDate,
+        receiptCount: card.receiptCount,
+      },
+    }));
+  };
 
   // 4. Pagination State
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -178,15 +196,27 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
   }, [sheet]);
 
   const snapshotProductsByName = useMemo(() => {
-    if (!liveSnapshot || !Array.isArray(liveSnapshot.products)) return undefined;
     const map = new Map<string, JulebProductSnapshot>();
-    liveSnapshot.products.forEach((p) => {
-      if (p && p.name) {
-        map.set(p.name.trim().toLowerCase(), p);
+    if (liveSnapshot && Array.isArray(liveSnapshot.products)) {
+      liveSnapshot.products.forEach((p) => {
+        if (p && p.name) {
+          map.set(p.name.trim().toLowerCase(), { ...p });
+        }
+      });
+    }
+    Object.entries(liveReceiptOverrides).forEach(([key, ov]) => {
+      const existing = map.get(key);
+      if (existing) {
+        map.set(key, {
+          ...existing,
+          firstReceiptDate: ov.firstReceiptDate || existing.firstReceiptDate,
+          lastReceiptDate: ov.lastReceiptDate || existing.lastReceiptDate,
+          receiptCount: ov.receiptCount > 0 ? ov.receiptCount : existing.receiptCount,
+        });
       }
     });
-    return map;
-  }, [liveSnapshot]);
+    return map.size > 0 ? map : undefined;
+  }, [liveSnapshot, liveReceiptOverrides]);
 
   // Run product & inventory analytics engine
   const analysis = useMemo(() => {
@@ -2163,7 +2193,12 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
                           )}
                           {item.isLongNotEntered && (
                             <span className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300 text-[10px] font-bold">
-                              {isAr ? `🕰️ آخر دخول منذ ${item.daysSinceLastReceipt}ي` : `🕰️ ${item.daysSinceLastReceipt}d ago`}
+                              {isAr ? `🕰️ آخر توريد منذ ${item.daysSinceLastReceipt}ي` : `🕰️ ${item.daysSinceLastReceipt}d ago`}
+                            </span>
+                          )}
+                          {item.lastReceiptDate && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-700/70 text-slate-600 dark:text-slate-300 text-[10px] font-mono font-bold">
+                              {isAr ? `📅 توريد: ${item.lastReceiptDate}` : `📅 In: ${item.lastReceiptDate}`}
                             </span>
                           )}
                         </div>
@@ -2975,6 +3010,7 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
         initialItem={selectedCardItem}
         allItems={allItems}
         extensionReady={extensionReady}
+        onCardLoaded={handleCardLoaded}
       />
     </div>
   );

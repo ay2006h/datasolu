@@ -1,6 +1,6 @@
-export const APP_VERSION = 'v3.2.0';
-export const APP_VERSION_NUMBER = '3.2.0';
-export const APP_LAST_UPDATED = '2026-12-06';
+export const APP_VERSION = 'v3.2.1';
+export const APP_VERSION_NUMBER = '3.2.1';
+export const APP_LAST_UPDATED = '2026-12-07';
 
 export interface VersionChangelogItem {
   version: string;
@@ -12,6 +12,20 @@ export interface VersionChangelogItem {
 }
 
 export const VERSION_CHANGELOG: VersionChangelogItem[] = [
+  {
+    version: 'v3.2.1',
+    date: '2026-12-07',
+    titleAr: 'إصلاح ظهور تاريخ التوريد في جداول الرواكد والأصناف وفصل وتمييز حركات التحويل عن المبيعات',
+    titleEn: 'Fix Supply/Receipt Dates in Dead Stock & Inventory + Separate Color-Coded Warehouse Transfers',
+    highlightsAr: [
+      'إصلاح استعلام تواريخ التوريد والدخول في إضافة جوليب v2.4.3 ليشمل تاريخ أول وآخر توريد حتى للأصناف القديمة ويظهر مباشرة في صفحتي الرواكد والمخزون.',
+      'فصل «التحويلات الصادرة لمخازن أخرى» بلون بنفسجي مميز و«التحويلات الواردة» باللون السماوي عن «مبيعات العملاء» (البرتقالي) في كارت حركة الصنف والرسوم وفلاتر الجدول.',
+    ],
+    highlightsEn: [
+      'Fixed Juleb extension v2.4.3 receipt/supply date query using valid location IDs and full-history backfill so dates appear across Inventory and Dead Stock tables.',
+      'Separated Outgoing Warehouse Transfers (Purple) and Incoming Transfers (Sky Blue) from Customer Sales (Amber) across summary cards, charts, and ledger filter pills.',
+    ],
+  },
   {
     version: 'v3.2.0',
     date: '2026-12-06',

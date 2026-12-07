@@ -11,7 +11,7 @@ import {
 import { analyzeColumns } from './excelParser';
 
 export const EXPECTED_SERVER_VERSION = '3.4.0';
-export const EXPECTED_EXTENSION_VERSION = '2.4.2';
+export const EXPECTED_EXTENSION_VERSION = '2.4.3';
 
 const LOCAL_SYNC_ENDPOINTS = ['http://127.0.0.1:8080', 'http://localhost:8080'];
 const LOCAL_PRINT_ENDPOINTS = ['http://127.0.0.1:9123', 'http://localhost:9123'];
@@ -401,14 +401,29 @@ export async function fetchItemMovementCard(params: {
         daysBack: params.daysBack ?? 180,
         totalIn: it.totalReceivedQty ?? 0,
         totalOut: Math.round(totalOut * 1000) / 1000,
+        totalPurchaseIn: it.totalReceivedQty ?? 0,
+        totalTransferIn: 0,
+        totalSalesOut: Math.round(totalOut * 1000) / 1000,
+        totalTransferOut: 0,
         firstReceiptDate: it.firstReceiptDate,
         lastReceiptDate: it.lastReceiptDate,
         receiptCount: it.receiptCount ?? 0,
         activeOutDays: it.activeSaleDays,
         maxSingleDayOut: it.maxSingleDayQty,
         maxSingleDayDate: it.maxSingleDayDate,
+        maxSingleDaySales: it.maxSingleDayQty,
+        maxSingleDaySalesDate: it.maxSingleDayDate,
         entries: entriesAsc.reverse(),
-        dailySeries: sortedDays.map((d) => ({ date: d.date, qtyIn: 0, qtyOut: d.qty })),
+        dailySeries: sortedDays.map((d) => ({
+          date: d.date,
+          qtyIn: 0,
+          qtyOut: d.qty,
+          purchaseIn: 0,
+          transferIn: 0,
+          salesOut: d.qty,
+          transferOut: 0,
+          otherOut: 0,
+        })),
         source: 'local_snapshot',
       },
     };

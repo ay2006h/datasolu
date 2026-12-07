@@ -393,14 +393,33 @@ export interface ItemMovementCardData {
   daysBack: number;
   totalIn: number;
   totalOut: number;
+  totalPurchaseIn?: number;
+  totalTransferIn?: number;
+  totalCustomerReturn?: number;
+  totalSalesOut?: number;
+  totalTransferOut?: number;
+  totalSupplierReturn?: number;
+  totalAdjIn?: number;
+  totalAdjOut?: number;
   firstReceiptDate: string | null;
   lastReceiptDate: string | null;
   receiptCount: number;
   activeOutDays: number;
   maxSingleDayOut: number;
   maxSingleDayDate: string | null;
+  maxSingleDaySales?: number;
+  maxSingleDaySalesDate?: string | null;
   entries: ItemMovementLedgerEntry[];
-  dailySeries: { date: string; qtyIn: number; qtyOut: number }[];
+  dailySeries: {
+    date: string;
+    qtyIn: number;
+    qtyOut: number;
+    purchaseIn?: number;
+    transferIn?: number;
+    salesOut?: number;
+    transferOut?: number;
+    otherOut?: number;
+  }[];
   source?: 'juleb_live' | 'local_snapshot';
 }
 

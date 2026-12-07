@@ -21,6 +21,7 @@ import * as XLSX from 'xlsx';
 import { useI18n } from '../locales/i18nContext';
 import {
   BranchAnalyticsSnapshot,
+  ItemMovementCardData,
   JulebProductSnapshot,
   ProductAnalyticsItem,
   SheetData,
@@ -133,9 +134,26 @@ export const DeadStockAnalysisPage: React.FC<DeadStockAnalysisPageProps> = ({
   const [page, setPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(15);
 
-  // Single-item card modal
+  // Single-item card modal & live receipt date overrides backfilled from fetched cards
   const [movementCardOpen, setMovementCardOpen] = useState<boolean>(false);
   const [selectedCardItem, setSelectedCardItem] = useState<ProductAnalyticsItem | null>(null);
+  const [liveReceiptOverrides, setLiveReceiptOverrides] = useState<
+    Record<string, { firstReceiptDate: string | null; lastReceiptDate: string | null; receiptCount: number }>
+  >({});
+
+  const handleCardLoaded = (card: ItemMovementCardData) => {
+    if (!card || (!card.lastReceiptDate && !card.firstReceiptDate)) return;
+    const key = (card.productName || '').trim().toLowerCase();
+    if (!key) return;
+    setLiveReceiptOverrides((prev) => ({
+      ...prev,
+      [key]: {
+        firstReceiptDate: card.firstReceiptDate,
+        lastReceiptDate: card.lastReceiptDate,
+        receiptCount: card.receiptCount,
+      },
+    }));
+  };
 
   useEffect(() => {
     setPage(1);
@@ -144,13 +162,36 @@ export const DeadStockAnalysisPage: React.FC<DeadStockAnalysisPageProps> = ({
   const mapping = useMemo(() => autoDetectProductMapping(sheet.columns), [sheet.columns]);
 
   const snapshotProductsByName = useMemo(() => {
-    if (!liveSnapshot || !Array.isArray(liveSnapshot.products)) return undefined;
     const map = new Map<string, JulebProductSnapshot>();
-    liveSnapshot.products.forEach((p) => {
-      if (p && p.name) map.set(p.name.trim().toLowerCase(), p);
+    if (liveSnapshot && Array.isArray(liveSnapshot.products)) {
+      liveSnapshot.products.forEach((p) => {
+        if (p && p.name) map.set(p.name.trim().toLowerCase(), { ...p });
+      });
+    }
+    Object.entries(liveReceiptOverrides).forEach(([key, ov]) => {
+      const existing = map.get(key);
+      if (existing) {
+        map.set(key, {
+          ...existing,
+          firstReceiptDate: ov.firstReceiptDate || existing.firstReceiptDate,
+          lastReceiptDate: ov.lastReceiptDate || existing.lastReceiptDate,
+          receiptCount: ov.receiptCount > 0 ? ov.receiptCount : existing.receiptCount,
+        });
+      }
     });
-    return map;
-  }, [liveSnapshot]);
+    return map.size > 0 ? map : undefined;
+  }, [liveSnapshot, liveReceiptOverrides]);
+
+  const showMissingReceiptNotice = useMemo(() => {
+    if (!liveSnapshot || !Array.isArray(liveSnapshot.products)) return false;
+    const stocked = liveSnapshot.products.filter((p) => (p.onHand ?? 0) > 0 || (p.available ?? 0) > 0);
+    if (stocked.length < 10) return false;
+    const withRec = stocked.filter((p) => {
+      const ov = liveReceiptOverrides[(p.name || '').trim().toLowerCase()];
+      return Boolean(p.lastReceiptDate || ov?.lastReceiptDate);
+    }).length;
+    return withRec / stocked.length < 0.2;
+  }, [liveSnapshot, liveReceiptOverrides]);
 
   const analysis = useMemo(() => {
     return analyzeProductsAndInventory(
@@ -582,6 +623,16 @@ export const DeadStockAnalysisPage: React.FC<DeadStockAnalysisPageProps> = ({
         </div>
       </div>
 
+      {showMissingReceiptNotice && (
+        <div className="p-3.5 rounded-2xl bg-sky-50/90 dark:bg-sky-950/35 border border-sky-300 dark:border-sky-800 flex flex-wrap items-center justify-between gap-2 text-xs text-sky-900 dark:text-sky-200 font-bold">
+          <span>
+            {isAr
+              ? '💡 ملاحظة: اللقطة الحالية تم سحبها قبل تحديث إصلاح تواريخ التوريد — حدّث إضافة جوليب إلى v2.4.3 ثم اضغط «مزامنة» ليتم سحب تواريخ التوريد لكل الأصناف دفعة واحدة (أو اضغط «حركة» بجانب أي صنف لجلب تاريخه فوراً).'
+              : '💡 Tip: Current snapshot was synced before the supply-date fix — update Juleb extension to v2.4.3 and re-sync to populate all supply dates (or click Card on any row).'}
+          </span>
+        </div>
+      )}
+
       {/* Executive KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         <div className="rounded-2xl p-4 bg-white dark:bg-slate-800/90 border border-amber-300/70 dark:border-amber-800/60 shadow-sm">
@@ -895,12 +946,18 @@ export const DeadStockAnalysisPage: React.FC<DeadStockAnalysisPageProps> = ({
                       </td>
 
                       <td className="py-3 px-3 text-[11px]">
-                        <div className="font-mono text-slate-700 dark:text-slate-300">
-                          {r.lastReceiptDate ? `${isAr ? 'آخر دخول:' : 'In:'} ${r.lastReceiptDate}` : '-'}
+                        <div className="font-mono font-bold text-slate-800 dark:text-slate-200">
+                          {r.lastReceiptDate
+                            ? `${isAr ? 'آخر توريد:' : 'Supply:'} ${r.lastReceiptDate}`
+                            : r.productCreatedDate
+                            ? `${isAr ? 'إنشاء:' : 'Created:'} ${r.productCreatedDate}`
+                            : isAr
+                            ? 'غير مسجل'
+                            : 'Not recorded'}
                         </div>
                         <div className="text-[10px] text-slate-400 font-mono">
-                          {r.firstReceiptDate ? `${isAr ? 'أول دخول:' : '1st:'} ${r.firstReceiptDate}` : ''}
-                          {r.receiptCount !== null ? ` • (${r.receiptCount}×)` : ''}
+                          {r.firstReceiptDate ? `${isAr ? 'أول توريد:' : '1st:'} ${r.firstReceiptDate}` : ''}
+                          {r.receiptCount !== null && r.receiptCount > 0 ? ` • (${r.receiptCount}×)` : ''}
                         </div>
                       </td>
 
@@ -963,6 +1020,7 @@ export const DeadStockAnalysisPage: React.FC<DeadStockAnalysisPageProps> = ({
         initialItem={selectedCardItem}
         allItems={allItems}
         extensionReady={extensionReady}
+        onCardLoaded={handleCardLoaded}
       />
     </div>
   );
