@@ -1,5 +1,8 @@
 import {
   BranchAnalyticsSnapshot,
+  EStockBridgeStatus,
+  EStockConfigPayload,
+  EStockDiscoverResult,
   ItemMovementCardData,
   Language,
   ProductAnalyticsItem,
@@ -15,6 +18,12 @@ export const EXPECTED_EXTENSION_VERSION = '2.5.0';
 
 const LOCAL_SYNC_ENDPOINTS = ['http://127.0.0.1:8080', 'http://localhost:8080'];
 const LOCAL_PRINT_ENDPOINTS = ['http://127.0.0.1:9123', 'http://localhost:9123'];
+const LOCAL_ESTOCK_ENDPOINTS = [
+  'http://127.0.0.1:8080',
+  'http://localhost:8080',
+  'http://127.0.0.1:8081',
+  'http://localhost:8081',
+];
 const MANIFEST_URLS = [
   './downloads/server_version.json',
   'https://deposit-rust-three.vercel.app/downloads/server_version.json',
@@ -22,6 +31,7 @@ const MANIFEST_URLS = [
 ];
 
 let lastDiscoveredSyncBase = LOCAL_SYNC_ENDPOINTS[0];
+let lastDiscoveredEStockBase = LOCAL_ESTOCK_ENDPOINTS[0];
 
 export function compareSemver(a: string | null | undefined, b: string | null | undefined): number {
   const pa = String(a || '0')
@@ -116,8 +126,14 @@ export async function checkUnifiedServerStatusAndUpdate(
 
   let syncOnline = false;
   let runningVersion: string | null = null;
+  let serverId: string | null = null;
   let isUnified = false;
   let analyticsBridge = false;
+  let estockBridge = false;
+  let estockBaseUrl: string | null = null;
+  let estockConfigured = false;
+  let estockDatabase: string | null = null;
+  let estockServer: string | null = null;
   let printerName = '';
 
   for (const base of orderedSync) {
@@ -129,18 +145,54 @@ export async function checkUnifiedServerStatusAndUpdate(
           syncOnline = true;
           lastDiscoveredSyncBase = base;
           runningVersion = String(data.version || '1.0.0');
+          serverId = data.serverId ? String(data.serverId) : null;
           isUnified = Boolean(
             data.unified ||
               data.serverId === 'pharmacy-unified-server' ||
+              data.serverId === 'estock-datasolu-bridge' ||
               compareSemver(runningVersion, '3.2.0') >= 0
           );
-          analyticsBridge = Boolean(data.analyticsBridge || compareSemver(runningVersion, '3.4.0') >= 0);
+          analyticsBridge = Boolean(
+            data.analyticsBridge ||
+              data.estockBridge ||
+              compareSemver(runningVersion, '3.4.0') >= 0
+          );
+          if (data.estockBridge) {
+            estockBridge = true;
+            estockBaseUrl = base;
+            lastDiscoveredEStockBase = base;
+          }
           printerName = String(data.printer || '');
           break;
         }
       }
     } catch {
       // try next
+    }
+  }
+
+  // Probe E-Stock bridge status on 8080/8081
+  const orderedEStock = [
+    ...(estockBaseUrl ? [estockBaseUrl] : [lastDiscoveredEStockBase]),
+    ...LOCAL_ESTOCK_ENDPOINTS.filter((u) => u !== (estockBaseUrl || lastDiscoveredEStockBase)),
+  ];
+  for (const eBase of orderedEStock) {
+    try {
+      const eRes = await fetchWithTimeout(`${eBase}/api/estock/status`, {}, 1500);
+      if (eRes.ok) {
+        const eData = await eRes.json();
+        if (eData && eData.ok) {
+          estockBridge = true;
+          estockBaseUrl = eBase;
+          lastDiscoveredEStockBase = eBase;
+          estockConfigured = Boolean(eData.configured);
+          estockDatabase = eData.config?.database ? String(eData.config.database) : null;
+          estockServer = eData.config?.server ? String(eData.config.server) : null;
+          break;
+        }
+      }
+    } catch {
+      // ignore
     }
   }
 
@@ -204,9 +256,11 @@ export async function checkUnifiedServerStatusAndUpdate(
     }
   }
 
+  const isStandaloneEStockBridge = serverId === 'estock-datasolu-bridge';
   const missingAnalyticsBridge = Boolean(syncOnline && !analyticsBridge);
   const updateAvailable = Boolean(
-    runningVersion !== null &&
+    !isStandaloneEStockBridge &&
+      runningVersion !== null &&
       (compareSemver(runningVersion, latestVersion) < 0 || !isUnified || missingAnalyticsBridge)
   );
   const extensionUpdateAvailable = Boolean(
@@ -222,8 +276,14 @@ export async function checkUnifiedServerStatusAndUpdate(
       extensionReady: extPing.ready,
       extensionVersion: extPing.version,
       runningVersion,
+      serverId,
       isUnified,
       analyticsBridge,
+      estockBridge,
+      estockBaseUrl,
+      estockConfigured,
+      estockDatabase,
+      estockServer,
       printerName,
       baseUrl: lastDiscoveredSyncBase,
     },
@@ -322,6 +382,139 @@ export async function fetchBranchSnapshot(
   return { ok: false, exists: false, updatedAt: 0, snapshot: null };
 }
 
+async function resolveEStockBaseUrl(): Promise<string | null> {
+  const ordered = [
+    lastDiscoveredEStockBase,
+    ...LOCAL_ESTOCK_ENDPOINTS.filter((u) => u !== lastDiscoveredEStockBase),
+  ];
+  for (const base of ordered) {
+    try {
+      const r = await fetchWithTimeout(`${base}/api/estock/status`, {}, 1500);
+      if (r.ok) {
+        const j = await r.json();
+        if (j && j.ok) {
+          lastDiscoveredEStockBase = base;
+          return base;
+        }
+      }
+    } catch {
+      // try next
+    }
+  }
+  return null;
+}
+
+export async function fetchEStockStatus(): Promise<(EStockBridgeStatus & { baseUrl?: string }) | null> {
+  const base = await resolveEStockBaseUrl();
+  if (!base) return null;
+  try {
+    const r = await fetchWithTimeout(`${base}/api/estock/status`, {}, 3000);
+    if (!r.ok) return null;
+    const j = await r.json();
+    return j && j.ok ? { ...(j as EStockBridgeStatus), baseUrl: base } : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function discoverEStockDatabase(payload: {
+  server: string;
+  authMode: 'windows' | 'sql';
+  username?: string;
+  password?: string;
+  database?: string;
+}): Promise<EStockDiscoverResult> {
+  const base = await resolveEStockBaseUrl();
+  if (!base) {
+    return {
+      ok: false,
+      error: 'أداة ربط E-Stock غير مشغّلة على الجهاز (8080/8081). شغّل EStock_DataSolu_Bridge.bat أولاً.',
+      server: payload.server,
+      databases: [],
+      selectedDatabase: '',
+      tables: [],
+      suggestedMap: {},
+    };
+  }
+  try {
+    const r = await fetchWithTimeout(
+      `${base}/api/estock/discover`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      25000
+    );
+    return (await r.json()) as EStockDiscoverResult;
+  } catch (err: any) {
+    return {
+      ok: false,
+      error: err?.message || 'فشل الاتصال بخادم SQL Server.',
+      server: payload.server,
+      databases: [],
+      selectedDatabase: '',
+      tables: [],
+      suggestedMap: {},
+    };
+  }
+}
+
+export async function saveEStockConfig(
+  payload: EStockConfigPayload
+): Promise<{ ok: boolean; error?: string }> {
+  const base = await resolveEStockBaseUrl();
+  if (!base) {
+    return { ok: false, error: 'أداة ربط E-Stock غير مشغّلة.' };
+  }
+  try {
+    const r = await fetchWithTimeout(
+      `${base}/api/estock/config`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      10000
+    );
+    return await r.json();
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'فشل حفظ إعدادات E-Stock.' };
+  }
+}
+
+export async function triggerEStockSync(periodDays?: number): Promise<{
+  ok: boolean;
+  snapshot?: BranchAnalyticsSnapshot | null;
+  productsCount?: number;
+  dailySalesCount?: number;
+  priceChangesCount?: number;
+  error?: string;
+}> {
+  const base = await resolveEStockBaseUrl();
+  if (!base) {
+    return { ok: false, error: 'أداة ربط E-Stock غير متصلة.' };
+  }
+  try {
+    const r = await fetchWithTimeout(
+      `${base}/api/estock/sync`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(periodDays ? { periodDays } : {}),
+      },
+      90000
+    );
+    return await r.json();
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'فشل سحب البيانات من E-Stock SQL.' };
+  }
+}
+
+export function getEStockSchemaExportUrl(): string {
+  return `${lastDiscoveredEStockBase}/api/estock/schema-export`;
+}
+
 export async function triggerBranchLiveSync(
   periodDays = 90
 ): Promise<{
@@ -332,10 +525,27 @@ export async function triggerBranchLiveSync(
   error?: string;
 }> {
   const res = await sendExtensionMessage<any>('DATASOLU_SYNC_NOW', { periodDays }, 90000);
+  if (res && res.ok) {
+    return res;
+  }
+
+  // Fallback: Check if E-Stock SQL Bridge is active & configured
+  const estockStatus = await fetchEStockStatus();
+  if (estockStatus && estockStatus.configured) {
+    const syncRes = await triggerEStockSync(periodDays);
+    if (syncRes.ok && syncRes.snapshot) {
+      return { ok: true, fromCache: false, snapshot: syncRes.snapshot };
+    }
+    return {
+      ok: false,
+      error: syncRes.error || 'تعذّر سحب بيانات E-Stock من قاعدة البيانات.',
+    };
+  }
+
   if (!res) {
     return {
       ok: false,
-      error: 'تعذّر التواصل مع إضافة جوجل كروم — تأكد من تثبيت الإضافة وتفعيلها.',
+      error: 'تعذّر التواصل مع إضافة جوليب أو أداة ربط E-Stock — راجع صفحة دليل التشغيل.',
     };
   }
   return res;
@@ -346,9 +556,33 @@ export async function fetchItemMovementCard(params: {
   productName?: string;
   barcode?: string;
   daysBack?: number;
+  sourceSystem?: 'juleb' | 'estock' | 'excel';
   fallbackItem?: ProductAnalyticsItem | null;
 }): Promise<{ ok: boolean; card?: ItemMovementCardData; error?: string }> {
-  // 1. Try live Juleb RPC via extension first
+  // 1. If snapshot source is E-Stock (or Juleb extension is not ready), check E-Stock SQL Bridge first
+  if (params.sourceSystem === 'estock') {
+    const base = await resolveEStockBaseUrl();
+    if (base) {
+      try {
+        const qs = new URLSearchParams();
+        if (params.productId) qs.set('productId', String(params.productId));
+        if (params.productName) qs.set('productName', params.productName);
+        if (params.barcode) qs.set('barcode', params.barcode);
+        qs.set('daysBack', String(params.daysBack ?? 180));
+        const r = await fetchWithTimeout(`${base}/api/estock/item-card?${qs.toString()}`, {}, 25000);
+        if (r.ok) {
+          const j = await r.json();
+          if (j && j.ok && j.card) {
+            return { ok: true, card: { ...j.card, source: 'estock_live' } };
+          }
+        }
+      } catch {
+        // fallback below
+      }
+    }
+  }
+
+  // 2. Try live Juleb RPC via extension
   const extRes = await sendExtensionMessage<{ ok?: boolean; card?: ItemMovementCardData; error?: string }>(
     'DATASOLU_GET_ITEM_CARD',
     {
@@ -362,6 +596,29 @@ export async function fetchItemMovementCard(params: {
 
   if (extRes && extRes.ok && extRes.card) {
     return { ok: true, card: { ...extRes.card, source: 'juleb_live' } };
+  }
+
+  // 3. Secondary check for E-Stock SQL Bridge if Juleb extension wasn't present
+  if (params.sourceSystem !== 'estock') {
+    const base = await resolveEStockBaseUrl();
+    if (base) {
+      try {
+        const qs = new URLSearchParams();
+        if (params.productId) qs.set('productId', String(params.productId));
+        if (params.productName) qs.set('productName', params.productName);
+        if (params.barcode) qs.set('barcode', params.barcode);
+        qs.set('daysBack', String(params.daysBack ?? 180));
+        const r = await fetchWithTimeout(`${base}/api/estock/item-card?${qs.toString()}`, {}, 25000);
+        if (r.ok) {
+          const j = await r.json();
+          if (j && j.ok && j.card) {
+            return { ok: true, card: { ...j.card, source: 'estock_live' } };
+          }
+        }
+      } catch {
+        // fallback below
+      }
+    }
   }
 
   // 2. Fallback to local snapshot/sheet daily sales data
@@ -636,7 +893,12 @@ export function buildWorkbooksFromSnapshot(
     [invSheetName]: buildSheet(invSheetName, inventoryRows),
   };
 
-  const fileLabel = isAr
+  const isEStock = snapshot.sourceSystem === 'estock';
+  const fileLabel = isEStock
+    ? isAr
+      ? `اي_ستوك_مباشر_${branchName}_${snapshot.periodDays}يوم`
+      : `EStock_Live_${branchName}_${snapshot.periodDays}d`
+    : isAr
     ? `جوليب_مباشر_${branchName}_${snapshot.periodDays}يوم`
     : `Juleb_Live_${branchName}_${snapshot.periodDays}d`;
 

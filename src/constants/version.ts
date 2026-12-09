@@ -1,6 +1,6 @@
-export const APP_VERSION = 'v3.2.1';
-export const APP_VERSION_NUMBER = '3.2.1';
-export const APP_LAST_UPDATED = '2026-12-07';
+export const APP_VERSION = 'v3.3.0';
+export const APP_VERSION_NUMBER = '3.3.0';
+export const APP_LAST_UPDATED = '2026-12-09';
 
 export interface VersionChangelogItem {
   version: string;
@@ -12,6 +12,24 @@ export interface VersionChangelogItem {
 }
 
 export const VERSION_CHANGELOG: VersionChangelogItem[] = [
+  {
+    version: 'v3.3.0',
+    date: '2026-12-09',
+    titleAr: 'ربط برنامج E-Stock (SQL Server) بأداة محمولة بدون تثبيت + صفحة تحليل الأسعار والهوامش وتغيّراتها',
+    titleEn: 'Portable Zero-Dependency E-Stock SQL Bridge + Price, Margin & Price-Change Analysis Suite',
+    highlightsAr: [
+      'إطلاق أداة EStock_DataSolu_Bridge.bat المحمولة للتشغيل على جهاز E-Stock بالصيدلية للقراءة الآمنة (Read-Only) من SQL Server دون أي برامج إضافية.',
+      'اكتشاف تلقائي لسيرفرات SQL وقواعد البيانات والجداول والأعمدة، مع إمكانية التعديل اليدوي ومزامنة تلقائية مع السيرفر الموحّد على المنفذ 8080.',
+      'إضافة تبويب «تحليل الأسعار والهوامش» لكشف الأصناف المباعة بخسارة أو بهامش ضعيف ومحاكاة السعر المستهدف وعرض سجل تغيّرات أسعار الشراء والبيع.',
+      'دعم كارت حركة صنف معين مباشرة من قاعدة بيانات E-Stock (فواتير الشراء والمبيعات والتحويلات والرصيد).',
+    ],
+    highlightsEn: [
+      'Added portable zero-dependency EStock_DataSolu_Bridge.bat (Read-Only SQL Server client via built-in Windows .NET SqlClient).',
+      'Automatic SQL instance discovery, database scoring, schema table/column auto-mapping, customizable mapping UI, and 8080/8081 unified bridge integration.',
+      'New Price & Margin Analysis tab detecting below-cost and low-margin SKUs, target margin pricing simulator, and historical purchase/sale price change log.',
+      'Live single-item movement card queries directly against E-Stock SQL ledger.',
+    ],
+  },
   {
     version: 'v3.2.1',
     date: '2026-12-07',

@@ -3010,6 +3010,7 @@ export const ProductInventoryAnalysis: React.FC<ProductInventoryAnalysisProps> =
         initialItem={selectedCardItem}
         allItems={allItems}
         extensionReady={extensionReady}
+        sourceSystem={liveSnapshot?.sourceSystem}
         onCardLoaded={handleCardLoaded}
       />
     </div>

@@ -16,6 +16,7 @@ import { SalesBranchPerformancePanel } from './components/SalesBranchPerformance
 import { StockMarketAnalysis } from './components/StockMarketAnalysis';
 import { ServerGuidePage } from './components/ServerGuidePage';
 import { DeadStockAnalysisPage } from './components/DeadStockAnalysisPage';
+import { PriceAndMarginAnalysisPage } from './components/PriceAndMarginAnalysisPage';
 import { useI18n } from './locales/i18nContext';
 import {
   AppMode,
@@ -395,11 +396,12 @@ export const App: React.FC = () => {
       if (snapRes.exists && snapRes.snapshot) {
         applyBranchSnapshotToWorkbooks(snapRes.snapshot, true);
         const ageMs = Date.now() - (snapRes.updatedAt || snapRes.snapshot.syncedAt || 0);
-        if (st.extensionReady && ageMs > 20 * 60 * 1000 && !autoSyncTriggeredRef.current) {
+        const canAutoSync = st.extensionReady || (st.estockBridge && st.estockConfigured);
+        if (canAutoSync && ageMs > 20 * 60 * 1000 && !autoSyncTriggeredRef.current) {
           autoSyncTriggeredRef.current = true;
           handleLiveSyncFromJuleb(syncPeriodDays, true);
         }
-      } else if (st.extensionReady && !autoSyncTriggeredRef.current) {
+      } else if ((st.extensionReady || (st.estockBridge && st.estockConfigured)) && !autoSyncTriggeredRef.current) {
         autoSyncTriggeredRef.current = true;
         handleLiveSyncFromJuleb(syncPeriodDays, false);
       }
@@ -491,11 +493,13 @@ export const App: React.FC = () => {
     []
   );
 
-  // Live Juleb snapshot only applies when active Sales workbook is from Juleb Live Sync
+  // Live branch snapshot applies when active Sales workbook is from Juleb or E-Stock Live Sync
   const isLiveJulebSalesWorkbook = Boolean(
     salesWorkbook?.fileName &&
       (salesWorkbook.fileName.startsWith('جوليب_مباشر_') ||
-        salesWorkbook.fileName.startsWith('Juleb_Live_'))
+        salesWorkbook.fileName.startsWith('Juleb_Live_') ||
+        salesWorkbook.fileName.startsWith('اي_ستوك_مباشر_') ||
+        salesWorkbook.fileName.startsWith('EStock_Live_'))
   );
   const matchedLiveSnapshot = isLiveJulebSalesWorkbook ? liveSnapshot : null;
 
@@ -701,15 +705,19 @@ export const App: React.FC = () => {
                 <span>
                   {liveSnapshot
                     ? isAr
-                      ? `بيانات جوليب الفعلية للفرع: ${liveSnapshot.branchName || liveSnapshot.branch?.name || 'الفرع'} (${liveSnapshot.products.length} صنف)`
-                      : `Live Branch: ${liveSnapshot.branchName || liveSnapshot.branch?.name || 'Branch'} (${liveSnapshot.products.length} SKUs)`
+                      ? `بيانات ${liveSnapshot.sourceSystem === 'estock' ? 'E-Stock' : 'جوليب'} الفعلية للفرع: ${liveSnapshot.branchName || liveSnapshot.branch?.name || 'الفرع'} (${liveSnapshot.products.length} صنف)`
+                      : `Live ${liveSnapshot.sourceSystem === 'estock' ? 'E-Stock' : 'Juleb'} Branch: ${liveSnapshot.branchName || liveSnapshot.branch?.name || 'Branch'} (${liveSnapshot.products.length} SKUs)`
+                    : serverStatus.estockBridge && !serverStatus.syncOnline
+                    ? isAr
+                      ? 'أداة ربط E-Stock متصلة — افتح دليل التشغيل لإكمال الإعداد والمزامنة'
+                      : 'E-Stock Bridge Online — open Setup Guide to connect SQL'
                     : serverStatus.syncOnline
                     ? isAr
-                      ? `متصل بالسيرفر الموحّد v${serverStatus.runningVersion || EXPECTED_SERVER_VERSION} — بانتظار المزامنة من جوليب`
+                      ? `متصل بالسيرفر الموحّد v${serverStatus.runningVersion || EXPECTED_SERVER_VERSION} — بانتظار المزامنة`
                       : `Connected to Unified Server v${serverStatus.runningVersion || EXPECTED_SERVER_VERSION}`
                     : isAr
-                    ? 'السيرفر المحلي غير مشغّل — افتح دليل السيرفر للربط التلقائي مع جوليب'
-                    : 'Unified Server offline — open Setup Guide'}
+                    ? 'السيرفر المحلي غير مشغّل — افتح دليل السيرفر لربط جوليب أو E-Stock'
+                    : 'Unified Server offline — open Setup Guide for Juleb or E-Stock'}
                 </span>
               </span>
 
@@ -752,9 +760,13 @@ export const App: React.FC = () => {
                     ? isAr
                       ? 'جاري التحديث...'
                       : 'Syncing...'
+                    : liveSnapshot?.sourceSystem === 'estock' || (serverStatus.estockConfigured && !serverStatus.extensionReady)
+                    ? isAr
+                      ? 'تحديث من E-Stock الآن'
+                      : 'Sync E-Stock Now'
                     : isAr
-                    ? 'تحديث من جوليب الآن'
-                    : 'Sync Juleb Now'}
+                    ? 'تحديث الآن (جوليب / E-Stock)'
+                    : 'Sync Live Now'}
                 </span>
               </button>
 
@@ -1400,6 +1412,18 @@ export const App: React.FC = () => {
                   </section>
                 )}
 
+                {/* 1.6 Price, Margin Audit & Price Change History */}
+                {activeTab === 'inventory_prices' && (
+                  <section>
+                    <PriceAndMarginAnalysisPage
+                      sheet={activeInventorySheet}
+                      liveSnapshot={liveSnapshot}
+                      extensionReady={serverStatus.extensionReady}
+                      onBackToInventory={() => setActiveTab('inventory_main')}
+                    />
+                  </section>
+                )}
+
                 {/* 2. Pivot Table for Inventory */}
                 {activeTab === 'pivot' && (
                   <section>
@@ -1443,6 +1467,7 @@ export const App: React.FC = () => {
             syncingLive={syncingLive}
             onCheckConnection={() => refreshServerAndUpdates(true)}
             onSyncNow={() => handleLiveSyncFromJuleb(syncPeriodDays, false)}
+            onSnapshotSynced={(snap) => applyBranchSnapshotToWorkbooks(snap, true)}
           />
         )}
       </main>

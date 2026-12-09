@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Server,
   Download,
@@ -12,16 +12,30 @@ import {
   ArrowUpRight,
   Clock,
   ShieldCheck,
+  Database,
+  Save,
+  Settings2,
+  ChevronDown,
+  ChevronUp,
+  FileJson,
 } from 'lucide-react';
 import { useI18n } from '../locales/i18nContext';
 import {
   BranchAnalyticsSnapshot,
+  EStockBridgeStatus,
+  EStockDiscoverResult,
+  EStockSchemaMap,
   UnifiedServerStatus,
   UnifiedServerUpdateInfo,
 } from '../types';
 import {
+  discoverEStockDatabase,
   EXPECTED_EXTENSION_VERSION,
   EXPECTED_SERVER_VERSION,
+  fetchEStockStatus,
+  getEStockSchemaExportUrl,
+  saveEStockConfig,
+  triggerEStockSync,
 } from '../utils/localServerBridge';
 
 interface ServerGuidePageProps {
@@ -33,7 +47,51 @@ interface ServerGuidePageProps {
   syncingLive: boolean;
   onCheckConnection: () => void;
   onSyncNow: () => void;
+  onSnapshotSynced?: (snapshot: BranchAnalyticsSnapshot) => void;
 }
+
+const ROLE_LABELS: Record<keyof EStockSchemaMap, { ar: string; en: string; cols: string[] }> = {
+  items: {
+    ar: 'جدول الأصناف (Items)',
+    en: 'Items Table',
+    cols: ['id', 'name', 'code', 'barcode', 'category', 'salePrice', 'costPrice', 'stock', 'createdDate'],
+  },
+  stock: {
+    ar: 'جدول أرصدة المخزون (إن وجد منفصلاً)',
+    en: 'Separate Stock Balances Table',
+    cols: ['itemId', 'qty', 'storeId'],
+  },
+  salesHeader: {
+    ar: 'رأس فواتير المبيعات (Sales Header)',
+    en: 'Sales Header',
+    cols: ['id', 'date', 'total', 'discount', 'cashierId', 'cashierName', 'paymentType', 'isReturn'],
+  },
+  salesDetails: {
+    ar: 'تفاصيل أصناف المبيعات (Sales Details)',
+    en: 'Sales Details',
+    cols: ['invoiceId', 'itemId', 'qty', 'unitPrice', 'unitCost', 'lineTotal', 'discount'],
+  },
+  purchasesHeader: {
+    ar: 'رأس فواتير الشراء (Purchases Header)',
+    en: 'Purchases Header',
+    cols: ['id', 'date', 'supplierName', 'total', 'isReturn'],
+  },
+  purchasesDetails: {
+    ar: 'تفاصيل فواتير الشراء (Purchases Details)',
+    en: 'Purchases Details',
+    cols: ['invoiceId', 'itemId', 'qty', 'unitCost', 'unitSalePrice', 'lineTotal'],
+  },
+  users: {
+    ar: 'جدول الموظفين / الكاشير (Users)',
+    en: 'Cashiers / Users Table',
+    cols: ['id', 'name'],
+  },
+  transfers: {
+    ar: 'جدول التحويلات المخزنية (Transfers)',
+    en: 'Warehouse Transfers Table',
+    cols: ['id', 'date', 'itemId', 'qty', 'direction', 'fromStore', 'toStore', 'reference'],
+  },
+};
 
 export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
   serverStatus,
@@ -44,6 +102,7 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
   syncingLive,
   onCheckConnection,
   onSyncNow,
+  onSnapshotSynced,
 }) => {
   const { language } = useI18n();
   const isAr = language === 'ar';
@@ -51,6 +110,149 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
   const syncedDateStr = liveSnapshot?.syncedAt
     ? new Date(liveSnapshot.syncedAt).toLocaleString(isAr ? 'ar-EG' : 'en-US')
     : null;
+
+  // E-Stock SQL Bridge Configuration State
+  const [estockStatus, setEstockStatus] = useState<(EStockBridgeStatus & { baseUrl?: string }) | null>(null);
+  const [esServer, setEsServer] = useState<string>('.\\SQLEXPRESS');
+  const [esAuthMode, setEsAuthMode] = useState<'windows' | 'sql'>('windows');
+  const [esUsername, setEsUsername] = useState<string>('sa');
+  const [esPassword, setEsPassword] = useState<string>('');
+  const [esHasSavedPassword, setEsHasSavedPassword] = useState<boolean>(false);
+  const [esDatabase, setEsDatabase] = useState<string>('');
+  const [esBranchName, setEsBranchName] = useState<string>('فرع E-Stock');
+  const [esAutoSyncMins, setEsAutoSyncMins] = useState<number>(15);
+  const [esSchemaMap, setEsSchemaMap] = useState<EStockSchemaMap>({});
+  const [discoverResult, setDiscoverResult] = useState<EStockDiscoverResult | null>(null);
+  const [discovering, setDiscovering] = useState<boolean>(false);
+  const [savingCfg, setSavingCfg] = useState<boolean>(false);
+  const [syncingEs, setSyncingEs] = useState<boolean>(false);
+  const [showAdvancedMapping, setShowAdvancedMapping] = useState<boolean>(false);
+  const [esMsg, setEsMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const loadEStockBridge = useCallback(async () => {
+    const st = await fetchEStockStatus();
+    setEstockStatus(st);
+    if (st) {
+      if (st.config?.server) setEsServer(st.config.server);
+      else if (st.detectedInstances?.length) setEsServer(st.detectedInstances[0]);
+      if (st.config?.authMode) setEsAuthMode(st.config.authMode);
+      if (st.config?.username) setEsUsername(st.config.username);
+      setEsHasSavedPassword(Boolean(st.config?.hasPassword));
+      if (st.config?.database) setEsDatabase(st.config.database);
+      if (st.config?.branchName) setEsBranchName(st.config.branchName);
+      if (st.config?.autoSyncMinutes !== undefined) setEsAutoSyncMins(st.config.autoSyncMinutes);
+      if (st.config?.schemaMap) setEsSchemaMap(st.config.schemaMap);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadEStockBridge();
+  }, [loadEStockBridge, serverStatus.estockBridge]);
+
+  const handleDiscover = async (overrideDb?: string) => {
+    setDiscovering(true);
+    setEsMsg(null);
+    try {
+      const effectivePass = esPassword || (esHasSavedPassword ? '__KEEP__' : '');
+      const res = await discoverEStockDatabase({
+        server: esServer.trim() || '.\\SQLEXPRESS',
+        authMode: esAuthMode,
+        username: esAuthMode === 'sql' ? esUsername.trim() : undefined,
+        password: esAuthMode === 'sql' ? effectivePass : undefined,
+        database: overrideDb || undefined,
+      });
+      setDiscoverResult(res);
+      if (res.ok) {
+        if (res.selectedDatabase) setEsDatabase(res.selectedDatabase);
+        if (res.suggestedMap) setEsSchemaMap(res.suggestedMap);
+        setEsMsg({
+          type: 'ok',
+          text: isAr
+            ? `تم الاتصال بنجاح واكتشاف قاعدة (${res.selectedDatabase}) — ${res.tables.length} جدول.`
+            : `Connected! Selected DB (${res.selectedDatabase}) with ${res.tables.length} tables.`,
+        });
+      } else {
+        setEsMsg({
+          type: 'err',
+          text: res.error || (isAr ? 'فشل الاتصال بخادم SQL Server.' : 'SQL connection failed.'),
+        });
+      }
+    } finally {
+      setDiscovering(false);
+    }
+  };
+
+  const buildConfigPayload = () => ({
+    server: esServer.trim() || '.\\SQLEXPRESS',
+    authMode: esAuthMode,
+    username: esAuthMode === 'sql' ? esUsername.trim() : '',
+    password: esAuthMode === 'sql' ? esPassword || (esHasSavedPassword ? '__KEEP__' : '') : '',
+    database: esDatabase.trim(),
+    branchName: esBranchName.trim() || (isAr ? 'فرع E-Stock' : 'E-Stock Branch'),
+    periodDays: syncPeriodDays,
+    autoSyncMinutes: esAutoSyncMins,
+    currencySymbol: 'ر.س',
+    schemaMap: esSchemaMap,
+  });
+
+  const handleSaveEStock = async (): Promise<boolean> => {
+    if (!esDatabase.trim()) {
+      setEsMsg({
+        type: 'err',
+        text: isAr ? 'اضغط «فحص الاتصال واكتشاف الجداول» أولاً لاختيار قاعدة البيانات.' : 'Discover database first.',
+      });
+      return false;
+    }
+    setSavingCfg(true);
+    setEsMsg(null);
+    try {
+      const res = await saveEStockConfig(buildConfigPayload());
+      if (res.ok) {
+        await loadEStockBridge();
+        setEsMsg({
+          type: 'ok',
+          text: isAr ? 'تم حفظ إعدادات E-Stock بنجاح.' : 'E-Stock settings saved.',
+        });
+        return true;
+      }
+      setEsMsg({ type: 'err', text: res.error || 'Failed to save config' });
+      return false;
+    } finally {
+      setSavingCfg(false);
+    }
+  };
+
+  const handleSaveAndSyncEStock = async () => {
+    setSyncingEs(true);
+    setEsMsg(null);
+    try {
+      if (esDatabase.trim()) {
+        const saved = await saveEStockConfig(buildConfigPayload());
+        if (!saved.ok) {
+          setEsMsg({ type: 'err', text: saved.error || 'Save failed' });
+          return;
+        }
+      }
+      const syncRes = await triggerEStockSync(syncPeriodDays);
+      if (syncRes.ok && syncRes.snapshot) {
+        if (onSnapshotSynced) onSnapshotSynced(syncRes.snapshot);
+        await loadEStockBridge();
+        setEsMsg({
+          type: 'ok',
+          text: isAr
+            ? `✅ تمت المزامنة بنجاح: ${syncRes.productsCount ?? 0} صنف، ${syncRes.dailySalesCount ?? 0} سجل مبيعات يومي، ${syncRes.priceChangesCount ?? 0} تغيّر سعر.`
+            : `✅ Synced: ${syncRes.productsCount ?? 0} SKUs, ${syncRes.dailySalesCount ?? 0} daily sales, ${syncRes.priceChangesCount ?? 0} price changes.`,
+        });
+      } else {
+        setEsMsg({
+          type: 'err',
+          text: syncRes.error || (isAr ? 'فشل سحب البيانات من E-Stock.' : 'E-Stock sync failed.'),
+        });
+      }
+    } finally {
+      setSyncingEs(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -64,13 +266,13 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
             <div>
               <h1 className="text-lg sm:text-2xl font-black text-slate-900 dark:text-white">
                 {isAr
-                  ? 'دليل تشغيل السيرفر الموحّد وربط إضافة جوليب'
-                  : 'Unified Local Server & Juleb Extension Setup Guide'}
+                  ? 'دليل تشغيل السيرفر الموحّد وربط جوليب و E-Stock'
+                  : 'Unified Local Server, Juleb Extension & E-Stock SQL Bridge Guide'}
               </h1>
               <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
                 {isAr
-                  ? 'نفس السيرفر الموحّد (8080 + 9123) لربط برنامج الحسابات (deposit) والملصقات (label) وتحليلات DataSolu مع مزامنة تلقائية لحركة الأصناف اليومية والمبيعات.'
-                  : 'Single unified local server (8080 + 9123) shared across deposit, label printer, and DataSolu with automatic branch sales & daily SKU movement sync.'}
+                  ? 'اربط الصيدلية مع DataSolu سواء عبر جوليب السحابي أو برنامج E-Stock (SQL Server) على جهاز الصيدلية.'
+                  : 'Connect Juleb POS or E-Stock Pharmacy Desktop (SQL Server) seamlessly to DataSolu.'}
               </p>
             </div>
           </div>
@@ -78,7 +280,10 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={onCheckConnection}
+              onClick={() => {
+                onCheckConnection();
+                loadEStockBridge();
+              }}
               className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 text-xs font-extrabold flex items-center gap-1.5 border border-slate-200 dark:border-slate-600"
             >
               <RefreshCw className="w-3.5 h-3.5" />
@@ -88,7 +293,7 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
         </div>
 
         {/* Live Status Grid */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
           {/* Card 1: Local Sync Server 8080 */}
           <div
             className={`p-4 rounded-2xl border ${
@@ -120,18 +325,50 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
               {serverStatus.syncOnline
                 ? serverStatus.analyticsBridge
                   ? isAr
-                    ? 'جسر تحليلات DataSolu مفعّل'
+                    ? 'جسر DataSolu مفعّل'
                     : 'DataSolu bridge active'
                   : isAr
-                  ? 'إصدار قديم — يرجى تحديث السيرفر'
-                  : 'Outdated — update server'
+                  ? 'يرجى تحديث السيرفر'
+                  : 'Update server'
                 : isAr
-                ? 'قم بتشغيل Pharmacy_Local_Server.bat'
-                : 'Run Pharmacy_Local_Server.bat'}
+                ? 'شغّل السيرفر أو جسر E-Stock'
+                : 'Run Server or E-Stock Bridge'}
             </p>
           </div>
 
-          {/* Card 2: Print Service 9123 */}
+          {/* Card 2: E-Stock SQL Bridge */}
+          <div
+            className={`p-4 rounded-2xl border ${
+              serverStatus.estockBridge
+                ? 'bg-indigo-50/70 dark:bg-indigo-950/30 border-indigo-200 dark:border-indigo-800'
+                : 'bg-slate-50 dark:bg-slate-900/60 border-slate-200 dark:border-slate-700'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-extrabold text-slate-700 dark:text-slate-200">
+                {isAr ? 'أداة E-Stock SQL' : 'E-Stock SQL Bridge'}
+              </span>
+              <Database className={`w-4 h-4 ${serverStatus.estockBridge ? 'text-indigo-600' : 'text-slate-400'}`} />
+            </div>
+            <div className="mt-1.5 text-sm font-black text-slate-900 dark:text-white">
+              {serverStatus.estockBridge
+                ? serverStatus.estockConfigured
+                  ? isAr
+                    ? 'متصل ومهيّأ'
+                    : 'Connected & Ready'
+                  : isAr
+                  ? 'يعمل — بحاجة إعداد'
+                  : 'Running — Needs Setup'
+                : isAr
+                ? 'غير مشغّل'
+                : 'Not Running'}
+            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+              {serverStatus.estockDatabase || (isAr ? 'انسخ الأداة لجهاز E-Stock' : 'Run on E-Stock PC')}
+            </p>
+          </div>
+
+          {/* Card 3: Print Service 9123 */}
           <div
             className={`p-4 rounded-2xl border ${
               serverStatus.printOnline
@@ -149,11 +386,11 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
               {serverStatus.printOnline ? (isAr ? 'متصل' : 'Online') : isAr ? 'غير متصل' : 'Offline'}
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-              {serverStatus.printerName || (isAr ? 'مشترك مع موقع الملصقات' : 'Shared with Label site')}
+              {serverStatus.printerName || (isAr ? 'مشترك مع الملصقات' : 'Shared with Label site')}
             </p>
           </div>
 
-          {/* Card 3: Chrome Extension */}
+          {/* Card 4: Chrome Extension */}
           <div
             className={`p-4 rounded-2xl border ${
               serverStatus.extensionReady
@@ -163,7 +400,7 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
           >
             <div className="flex items-center justify-between">
               <span className="text-xs font-extrabold text-slate-700 dark:text-slate-200">
-                {isAr ? 'إضافة جوجل كروم' : 'Chrome Extension'}
+                {isAr ? 'إضافة جوجل كروم (جوليب)' : 'Chrome Extension'}
               </span>
               <Puzzle className={`w-4 h-4 ${serverStatus.extensionReady ? 'text-emerald-600' : 'text-amber-500'}`} />
             </div>
@@ -182,12 +419,12 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
                   ? `يتوفر تحديث v${updateInfo.latestExtensionVersion}`
                   : `Update v${updateInfo.latestExtensionVersion} available`
                 : isAr
-                ? 'تسحب حركة الأصناف من جوليب تلقائياً'
-                : 'Auto-syncs branch data from Juleb'}
+                ? 'تسحب حركة جوليب تلقائياً'
+                : 'Auto-syncs Juleb'}
             </p>
           </div>
 
-          {/* Card 4: Active Branch Snapshot */}
+          {/* Card 5: Active Branch Snapshot */}
           <div className="p-4 rounded-2xl border bg-indigo-50/70 dark:bg-indigo-950/30 border-indigo-200 dark:border-indigo-800">
             <div className="flex items-center justify-between">
               <span className="text-xs font-extrabold text-indigo-800 dark:text-indigo-200">
@@ -204,10 +441,10 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
               {liveSnapshot
-                ? `${liveSnapshot.products.length} ${isAr ? 'صنف' : 'SKUs'} • ${syncedDateStr}`
+                ? `${liveSnapshot.products.length} ${isAr ? 'صنف' : 'SKUs'} (${liveSnapshot.sourceSystem === 'estock' ? 'E-Stock' : 'Juleb'}) • ${syncedDateStr}`
                 : isAr
-                ? 'افتح جوليب أو اضغط سحب الآن'
-                : 'Open Juleb or click Sync Now'}
+                ? 'اضغط سحب الآن'
+                : 'Click Sync Now'}
             </p>
           </div>
         </div>
@@ -216,7 +453,7 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
         <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2.5">
             <span className="text-xs font-extrabold text-slate-700 dark:text-slate-200">
-              {isAr ? 'فترة السحب التلقائي من جوليب:' : 'Juleb Sync Period:'}
+              {isAr ? 'فترة التحليل والسحب:' : 'Sync Analysis Period:'}
             </span>
             <select
               value={syncPeriodDays}
@@ -244,16 +481,47 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
                   ? 'جاري سحب وتطبيق بيانات الفرع...'
                   : 'Syncing & Applying Branch Data...'
                 : isAr
-                ? 'سحب وتطبيق بيانات الفرع من جوليب الآن'
-                : 'Pull & Apply Branch Data from Juleb Now'}
+                ? 'سحب وتطبيق بيانات الفرع الآن (جوليب / E-Stock)'
+                : 'Pull & Apply Branch Data Now (Juleb / E-Stock)'}
             </span>
           </button>
         </div>
       </div>
 
-      {/* Download Cards Grid (mirrors deposit & label download center) */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-        {/* 1. Unified Local Server */}
+      {/* Download Cards Grid */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
+        {/* 1. E-Stock Portable SQL Bridge */}
+        <div className="rounded-3xl bg-gradient-to-br from-indigo-50/80 to-white dark:from-indigo-950/40 dark:to-slate-800/90 border-2 border-indigo-300 dark:border-indigo-700 p-5 flex flex-col justify-between space-y-4 shadow-sm">
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-black">
+                <Database className="w-5 h-5" />
+              </span>
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-black bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300">
+                E-Stock SQL v1.0
+              </span>
+            </div>
+            <h3 className="text-base font-black text-slate-900 dark:text-white">
+              {isAr ? 'أداة ربط برنامج E-Stock (محمولة)' : 'E-Stock Portable SQL Bridge'}
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              {isAr
+                ? 'ملف واحد خفيف يُنسخ ويعمل على جهاز E-Stock بالصيدلية بدون أي برامج إضافية. يقرأ SQL Server بأمان (Read-Only) ويسحب المخزون والأسعار والمبيعات.'
+                : 'Single zero-dependency launcher for the E-Stock pharmacy PC. Read-only SQL access for stock, prices, sales & cashiers.'}
+            </p>
+          </div>
+
+          <a
+            href="./downloads/EStock_DataSolu_Bridge.bat"
+            download="EStock_DataSolu_Bridge.bat"
+            className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold flex items-center justify-center gap-2 shadow-sm transition-colors"
+          >
+            <Download className="w-4 h-4" />
+            <span>تحميل EStock_DataSolu_Bridge.bat</span>
+          </a>
+        </div>
+
+        {/* 2. Unified Local Server */}
         <div className="rounded-3xl bg-white dark:bg-slate-800/90 border border-slate-200 dark:border-slate-700 p-5 flex flex-col justify-between space-y-4 shadow-sm">
           <div className="space-y-2">
             <div className="flex items-center justify-between">
@@ -271,8 +539,8 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
               {isAr
-                ? 'ملف واحد يخدم برنامج الحسابات (deposit) وموقع الملصقات (label) وتحليلات DataSolu على المنافذ 8080 و 9123 مع تشغيل تلقائي مع الويندوز وأيقونة في شريط المهام.'
-                : 'One launcher connecting deposit, label printer, and DataSolu on ports 8080 & 9123 with Windows auto-start and system tray.'}
+                ? 'ملف واحد يخدم برنامج الحسابات (deposit) وموقع الملصقات (label) وDataSolu على المنافذ 8080 و 9123 مع تشغيل تلقائي.'
+                : 'Unified launcher connecting deposit, label printer, and DataSolu on ports 8080 & 9123.'}
             </p>
           </div>
 
@@ -286,7 +554,7 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
           </a>
         </div>
 
-        {/* 2. Chrome Extension */}
+        {/* 3. Chrome Extension */}
         <div className="rounded-3xl bg-white dark:bg-slate-800/90 border border-slate-200 dark:border-slate-700 p-5 flex flex-col justify-between space-y-4 shadow-sm">
           <div className="space-y-2">
             <div className="flex items-center justify-between">
@@ -299,13 +567,13 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
             </div>
             <h3 className="text-base font-black text-slate-900 dark:text-white">
               {isAr
-                ? 'إضافة جوجل كروم (جوليب × DataSolu × الملصقات)'
-                : 'Chrome Extension (Juleb × DataSolu × Labels)'}
+                ? 'إضافة كروم (جوليب × DataSolu)'
+                : 'Chrome Extension (Juleb × DataSolu)'}
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
               {isAr
-                ? 'تسحب المبيعات، المخزون، حركة الأصناف باليوم، وتواريخ دخول البضاعة من جوليب وتُرسلها تلقائياً إلى DataSolu مع كارت حركة صنف معين وعدّ الكاش وطباعة الملصقات.'
-                : 'Extracts branch sales, stock, daily item movement, and stock receipts from Juleb and syncs automatically with DataSolu.'}
+                ? 'تسحب المبيعات والمخزون وحركة الأصناف وتصلح قراءة الباركود باللغة العربية لمستخدمي جوليب.'
+                : 'Extracts branch data from Juleb and fixes Arabic keyboard barcode scans.'}
             </p>
           </div>
 
@@ -319,7 +587,7 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
           </a>
         </div>
 
-        {/* 3. Extra Tools & Links */}
+        {/* 4. Extra Tools & Links */}
         <div className="rounded-3xl bg-white dark:bg-slate-800/90 border border-slate-200 dark:border-slate-700 p-5 flex flex-col justify-between space-y-4 shadow-sm">
           <div className="space-y-2">
             <div className="flex items-center justify-between">
@@ -331,12 +599,12 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
               </span>
             </div>
             <h3 className="text-base font-black text-slate-900 dark:text-white">
-              {isAr ? 'ملف الشرح والربط مع المواقع الشقيقة' : 'Guide Text & Sibling Apps'}
+              {isAr ? 'ملف الشرح والمواقع الشقيقة' : 'Guide Text & Sibling Apps'}
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
               {isAr
-                ? 'ملف الشرح النصي، نسخة Node.js للسيرفر، وروابط مباشرة لبرنامجي الحسابات والملصقات المرتبطين بنفس السيرفر.'
-                : 'Arabic setup guide, Node.js server alternative, and quick links to deposit and label apps.'}
+                ? 'ملف الشرح النصي، نسخة Node.js، وروابط برنامجي الحسابات والملصقات.'
+                : 'Arabic text guide, Node.js alternative, and links to deposit & label apps.'}
             </p>
           </div>
 
@@ -346,14 +614,14 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
               download="اقرأني_طريقة_التشغيل.txt"
               className="flex-1 py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 text-[11px] font-extrabold text-center"
             >
-              📄 ملف الشرح
+              📄 الشرح
             </a>
             <a
               href="./downloads/Pharmacy_Node_Server.js"
               download="Pharmacy_Node_Server.js"
               className="flex-1 py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 text-[11px] font-extrabold text-center"
             >
-              ⚙️ Node.js
+              ⚙️ Node
             </a>
             <a
               href="https://deposit-rust-three.vercel.app/"
@@ -368,6 +636,341 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
         </div>
       </div>
 
+      {/* Interactive E-Stock SQL Bridge Configuration Panel */}
+      <div className="rounded-3xl bg-white dark:bg-slate-800/95 border-2 border-indigo-200 dark:border-indigo-800/80 p-6 shadow-sm space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-2xl bg-indigo-600 text-white flex items-center justify-center">
+              <Database className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-base sm:text-lg font-black text-slate-900 dark:text-white">
+                {isAr
+                  ? 'إعدادات ربط قاعدة بيانات E-Stock (SQL Server — قراءة فقط)'
+                  : 'E-Stock SQL Server Connection & Schema Mapping (Read-Only)'}
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {estockStatus
+                  ? isAr
+                    ? `الأداة متصلة على المنفذ ${estockStatus.port} ${estockStatus.pushToUnifiedServer ? 'وتدفع اللقطات تلقائياً للسيرفر الموحّد 8080' : '(منفذ مباشر 8080)'}`
+                    : `Bridge online on port ${estockStatus.port}`
+                  : isAr
+                  ? 'شغّل EStock_DataSolu_Bridge.bat على جهاز الصيدلية ثم اضغط «فحص الاتصال بالسيرفر الآن» أعلاه لإظهار حقول الربط الحية.'
+                  : 'Run EStock_DataSolu_Bridge.bat on the E-Stock PC, then click Refresh to configure SQL.'}
+              </p>
+            </div>
+          </div>
+
+          {estockStatus && estockStatus.configured && (
+            <a
+              href={getEStockSchemaExportUrl()}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 text-xs font-extrabold flex items-center gap-1.5"
+            >
+              <FileJson className="w-4 h-4 text-indigo-500" />
+              <span>{isAr ? 'تصدير أسماء الجداول فقط (JSON)' : 'Export Schema Only (JSON)'}</span>
+            </a>
+          )}
+        </div>
+
+        {estockStatus && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div>
+                <label className="block text-[11px] font-extrabold text-slate-600 dark:text-slate-300 mb-1">
+                  {isAr ? 'عنوان سيرفر SQL Server:' : 'SQL Server / Instance:'}
+                </label>
+                <input
+                  list="estock-sql-instances"
+                  type="text"
+                  value={esServer}
+                  onChange={(e) => setEsServer(e.target.value)}
+                  placeholder=".\SQLEXPRESS"
+                  dir="ltr"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white"
+                />
+                <datalist id="estock-sql-instances">
+                  {(estockStatus.detectedInstances || []).map((inst) => (
+                    <option key={inst} value={inst} />
+                  ))}
+                </datalist>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-extrabold text-slate-600 dark:text-slate-300 mb-1">
+                  {isAr ? 'طريقة الدخول (Authentication):' : 'Auth Mode:'}
+                </label>
+                <select
+                  value={esAuthMode}
+                  onChange={(e) => setEsAuthMode(e.target.value as 'windows' | 'sql')}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white"
+                >
+                  <option value="windows">{isAr ? 'مصادقة ويندوز (Windows Auth)' : 'Windows Authentication'}</option>
+                  <option value="sql">{isAr ? 'اسم مستخدم وكلمة مرور SQL' : 'SQL Server Login'}</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-extrabold text-slate-600 dark:text-slate-300 mb-1">
+                  {isAr ? 'اسم الصيدلية / الفرع:' : 'Branch Name:'}
+                </label>
+                <input
+                  type="text"
+                  value={esBranchName}
+                  onChange={(e) => setEsBranchName(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-extrabold text-slate-600 dark:text-slate-300 mb-1">
+                  {isAr ? 'المزامنة التلقائية:' : 'Auto-Sync Interval:'}
+                </label>
+                <select
+                  value={esAutoSyncMins}
+                  onChange={(e) => setEsAutoSyncMins(Number(e.target.value))}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white"
+                >
+                  <option value={10}>{isAr ? 'كل 10 دقائق' : 'Every 10 mins'}</option>
+                  <option value={15}>{isAr ? 'كل 15 دقيقة (موصى به)' : 'Every 15 mins'}</option>
+                  <option value={30}>{isAr ? 'كل 30 دقيقة' : 'Every 30 mins'}</option>
+                  <option value={60}>{isAr ? 'كل ساعة' : 'Every hour'}</option>
+                  <option value={0}>{isAr ? 'يدوي فقط' : 'Manual only'}</option>
+                </select>
+              </div>
+            </div>
+
+            {esAuthMode === 'sql' && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700">
+                <div>
+                  <label className="block text-[11px] font-extrabold text-slate-600 dark:text-slate-300 mb-1">
+                    {isAr ? 'اسم المستخدم (SQL User):' : 'SQL Username:'}
+                  </label>
+                  <input
+                    type="text"
+                    value={esUsername}
+                    onChange={(e) => setEsUsername(e.target.value)}
+                    dir="ltr"
+                    className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-extrabold text-slate-600 dark:text-slate-300 mb-1">
+                    {isAr
+                      ? `كلمة المرور${esHasSavedPassword && !esPassword ? ' (محفوظة — اتركها فارغة للإبقاء عليها)' : ''}:`
+                      : 'SQL Password:'}
+                  </label>
+                  <input
+                    type="password"
+                    value={esPassword}
+                    onChange={(e) => setEsPassword(e.target.value)}
+                    placeholder={esHasSavedPassword ? '••••••••' : ''}
+                    dir="ltr"
+                    className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white"
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                disabled={discovering}
+                onClick={() => handleDiscover()}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-sm"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${discovering ? 'animate-spin' : ''}`} />
+                <span>{isAr ? 'فحص الاتصال واكتشاف الجداول تلقائياً' : 'Test & Auto-Discover Tables'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={savingCfg || !esDatabase}
+                onClick={handleSaveEStock}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 dark:hover:bg-slate-600 disabled:opacity-50 text-white text-xs font-extrabold flex items-center gap-1.5"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{isAr ? 'حفظ الإعدادات' : 'Save Settings'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={syncingEs || !esDatabase}
+                onClick={handleSaveAndSyncEStock}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-sm"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingEs ? 'animate-spin' : ''}`} />
+                <span>
+                  {syncingEs
+                    ? isAr
+                      ? 'جاري السحب من E-Stock...'
+                      : 'Syncing E-Stock...'
+                    : isAr
+                    ? 'حفظ وسحب بيانات E-Stock الآن'
+                    : 'Save & Sync E-Stock Now'}
+                </span>
+              </button>
+            </div>
+
+            {esMsg && (
+              <div
+                className={`p-3 rounded-2xl text-xs font-bold border ${
+                  esMsg.type === 'ok'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
+                    : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+                }`}
+              >
+                {esMsg.text}
+              </div>
+            )}
+
+            {(discoverResult?.ok || estockStatus.configured) && (
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-extrabold text-slate-700 dark:text-slate-200">
+                      {isAr ? 'قاعدة البيانات المختارة:' : 'Selected Database:'}
+                    </span>
+                    {discoverResult?.databases && discoverResult.databases.length > 0 ? (
+                      <select
+                        value={esDatabase}
+                        onChange={(e) => {
+                          setEsDatabase(e.target.value);
+                          handleDiscover(e.target.value);
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 text-xs font-black text-slate-900 dark:text-white"
+                      >
+                        {discoverResult.databases.map((db) => (
+                          <option key={db} value={db}>
+                            {db}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span className="px-2.5 py-1 rounded-lg bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-xs font-black">
+                        {esDatabase}
+                      </span>
+                    )}
+                  </div>
+
+                  {discoverResult?.tables && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAdvancedMapping((s) => !s)}
+                      className="text-xs font-extrabold text-indigo-600 dark:text-indigo-400 flex items-center gap-1"
+                    >
+                      <Settings2 className="w-3.5 h-3.5" />
+                      <span>{isAr ? 'تخصيص الجداول والأعمدة يدوياً' : 'Customize Table & Column Mapping'}</span>
+                      {showAdvancedMapping ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                    </button>
+                  )}
+                </div>
+
+                {/* Detected Tables Summary Pills */}
+                <div className="flex flex-wrap gap-2">
+                  {(Object.keys(ROLE_LABELS) as (keyof EStockSchemaMap)[]).map((role) => {
+                    const mappedTable = esSchemaMap[role]?.table;
+                    const cnt = discoverResult?.tableCounts?.[role];
+                    return (
+                      <span
+                        key={role}
+                        className={`px-2.5 py-1 rounded-xl text-[11px] font-bold border ${
+                          mappedTable
+                            ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500'
+                        }`}
+                      >
+                        {isAr ? ROLE_LABELS[role].ar.split('(')[0].trim() : ROLE_LABELS[role].en}:{' '}
+                        <strong>{mappedTable || (isAr ? 'غير مرتبط' : 'Unmapped')}</strong>
+                        {cnt !== undefined ? ` (${cnt.toLocaleString()})` : ''}
+                      </span>
+                    );
+                  })}
+                </div>
+
+                {/* Collapsible Manual Table/Column Mapping Editor */}
+                {showAdvancedMapping && discoverResult?.tables && (
+                  <div className="pt-3 border-t border-slate-200 dark:border-slate-700 grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {(Object.keys(ROLE_LABELS) as (keyof EStockSchemaMap)[]).map((role) => {
+                      const cur = esSchemaMap[role];
+                      const tableObj = discoverResult.tables.find((t) => t.name === cur?.table);
+                      const cols = tableObj?.columns || [];
+                      return (
+                        <div
+                          key={role}
+                          className="p-3 rounded-2xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 space-y-2"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-black text-slate-800 dark:text-white">
+                              {isAr ? ROLE_LABELS[role].ar : ROLE_LABELS[role].en}
+                            </span>
+                            <select
+                              value={cur?.table || ''}
+                              onChange={(e) => {
+                                const tbl = e.target.value;
+                                setEsSchemaMap((prev) => ({
+                                  ...prev,
+                                  [role]: tbl
+                                    ? { table: tbl, columns: prev[role]?.columns || {} }
+                                    : null,
+                                }));
+                              }}
+                              className="px-2 py-1 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-bold max-w-[180px]"
+                            >
+                              <option value="">{isAr ? '— غير مستخدم —' : '— None —'}</option>
+                              {discoverResult.tables.map((t) => (
+                                <option key={t.name} value={t.name}>
+                                  {t.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          {cur?.table && (
+                            <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                              {ROLE_LABELS[role].cols.map((colRole) => (
+                                <div key={colRole}>
+                                  <span className="block text-[10px] font-bold text-slate-400">{colRole}</span>
+                                  <select
+                                    value={cur.columns?.[colRole] || ''}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setEsSchemaMap((prev) => ({
+                                        ...prev,
+                                        [role]: {
+                                          table: cur.table,
+                                          columns: {
+                                            ...(prev[role]?.columns || {}),
+                                            [colRole]: val,
+                                          },
+                                        },
+                                      }));
+                                    }}
+                                    className="w-full px-1.5 py-1 rounded-md bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[10px] font-bold"
+                                  >
+                                    <option value="">—</option>
+                                    {cols.map((cn) => (
+                                      <option key={cn} value={cn}>
+                                        {cn}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* Step-by-step Instructions */}
       <div className="rounded-3xl bg-white dark:bg-slate-800/95 border border-slate-200 dark:border-slate-700 p-6 shadow-sm space-y-4">
         <div className="flex items-center gap-2">
@@ -379,34 +982,28 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
 
         <ol className="space-y-3 text-xs sm:text-sm text-slate-700 dark:text-slate-300 leading-relaxed list-decimal list-inside">
           <li>
-            <strong>{isAr ? 'تشغيل السيرفر الموحّد:' : 'Run Unified Server:'}</strong>{' '}
+            <strong>{isAr ? 'لربط برنامج E-Stock (جهاز آخر بالصيدلية):' : 'Connecting E-Stock PC:'}</strong>{' '}
             {isAr
-              ? 'أنشئ مجلداً ثابتاً على جهاز الصيدلية (مثل D:\\PharmacyServer) وضع بداخله ملف Pharmacy_Local_Server.bat ثم افتحه مرتين. (إذا كنت قد شغلته مسبقاً من موقع deposit أو الملصقات، حدّثه للإصدار v3.4.0 ليظهر إشعار التحديث والتكامل مع DataSolu).'
-              : 'Create a fixed folder (e.g., D:\\PharmacyServer), place Pharmacy_Local_Server.bat inside, and double-click it.'}
+              ? 'حمّل ملف EStock_DataSolu_Bridge.bat وانسخه لمجلد ثابت على الجهاز المثبت عليه E-Stock ثم شغّله (اضغط More info ثم Run anyway إذا ظهرت شاشة حماية ويندوز). افتح هذا الموقع على نفس الجهاز أو من نفس المتصفح واختر قاعدة البيانات من لوحة «إعدادات ربط E-Stock» أعلاه ثم اضغط «حفظ وسحب بيانات E-Stock الآن».'
+              : 'Copy EStock_DataSolu_Bridge.bat to the E-Stock PC and run it. Open this setup page, click Test & Auto-Discover Tables, then Save & Sync E-Stock Now.'}
           </li>
           <li>
-            <strong>{isAr ? 'تجاوز رسالة حماية ويندوز (SmartScreen):' : 'Windows SmartScreen:'}</strong>{' '}
+            <strong>{isAr ? 'لربط جوليب السحابي مع deposit والملصقات:' : 'Unified Server for Juleb:'}</strong>{' '}
             {isAr
-              ? 'إذا ظهرت نافذة زرقاء اضغط More info ثم Run anyway. سيعمل السيرفر في الخلفية تلقائياً عند كل تشغيل للويندوز وتظهر أيقونة خضراء بجانب الساعة.'
-              : 'Click More info -> Run anyway. The server runs silently in the background with Windows Auto-Start and a green tray icon.'}
-          </li>
-          <li>
-            <strong>{isAr ? 'تثبيت إضافة جوجل كروم (v2.4.0):' : 'Install Chrome Extension (v2.4.0):'}</strong>{' '}
-            {isAr
-              ? 'حمّل Juleb_POS_Extension.zip وفك ضغطه، ثم افتح chrome://extensions (أو edge://extensions)، فعّل Developer mode بالأعلى واضغط Load unpacked واختر مجلد الإضافة (أو اضغط Reload إذا كانت مثبتة مسبقاً).'
-              : 'Unzip Juleb_POS_Extension.zip, open chrome://extensions, enable Developer mode, and click Load unpacked (or Reload if updating).'}
+              ? 'أنشئ مجلداً ثابتاً مثل D:\\PharmacyServer وضع بداخله Pharmacy_Local_Server.bat ثم افتحه مرتين، وثبّت إضافة الجوجل كروم Juleb_POS_Extension.zip من chrome://extensions.'
+              : 'Place Pharmacy_Local_Server.bat in D:\\PharmacyServer, launch it, and load Juleb_POS_Extension.zip via chrome://extensions.'}
           </li>
           <li>
             <strong>{isAr ? 'التحميل التلقائي بمجرد فتح الموقع:' : 'Automatic Branch Sync on Open:'}</strong>{' '}
             {isAr
-              ? 'عند فتح جوليب تقوم الإضافة دورياً بسحب بيانات الفرع الفعلية (المبيعات + المخزون + حركة الأصناف باليوم + تواريخ دخول البضاعة) وحفظها في السيرفر المحلي. وبمجرد فتح DataSolu على الجهاز يتم تحميل بيانات الفرع وتطبيقها مباشرة على قسمي المبيعات والمخزون والتوجيهات.'
-              : 'When Juleb is open, the extension syncs real branch sales, stock, daily item movements, and receipt dates to the local server. Opening DataSolu automatically loads and applies them.'}
+              ? 'بمجرد فتح DataSolu يتم سحب بيانات المخزون والأسعار والهوامش والمبيعات والكاشير وحركة الأصناف من جوليب أو E-Stock تلقائياً دون أي رفع يدوي.'
+              : 'Opening DataSolu automatically loads live inventory, pricing margins, sales, cashiers, and SKU movement from Juleb or E-Stock.'}
           </li>
           <li>
-            <strong>{isAr ? 'متابعة التحديثات وكارت الصنف:' : 'Update Alerts & Item Movement Cards:'}</strong>{' '}
+            <strong>{isAr ? 'تحليل الأسعار وكارت الصنف:' : 'Pricing Audit & Movement Cards:'}</strong>{' '}
             {isAr
-              ? 'عند رفع أي تحديث للسيرفر أو الإضافة على أي من المواقع الثلاثة، يظهر شريط إشعار فوري بأعلى الصفحة للتحميل والتحديث بضغطة واحدة. كما يمكنك من قسم المخزون فتح كارت حركة أي صنف معين وتفعيل استبعاد وفلترة الرواكد والدفعات الكبيرة.'
-              : 'Any update published to any of the 3 sites triggers an immediate notification banner. Use the Inventory tab to open individual item movement cards and smart dead-stock exclusions.'}
+              ? 'انتقل إلى قسم المخزون ← «تحليل الأسعار والهوامش» لكشف البيع بخسارة والهوامش الضعيفة وسجل تغيّرات الأسعار، واضغط أيقونة الحركة لأي صنف لفتح كارته المباشر من SQL أو جوليب.'
+              : 'Open Inventory -> Prices & Margins to audit below-cost items, simulate target margins, review price change logs, and view live item cards.'}
           </li>
         </ol>
 
@@ -414,8 +1011,8 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
           <ShieldCheck className="w-4 h-4 flex-shrink-0" />
           <span>
             {isAr
-              ? 'جميع بيانات الفرع وحركة الأصناف تُحفظ محلياً على جهازك داخل مجلد PharmacyData\\analytics_snapshot.json ولا تُرفع لأي خادم خارجي.'
-              : 'All branch data stays 100% local on your machine in PharmacyData\\analytics_snapshot.json.'}
+              ? 'أداة E-Stock تعمل بصلاحية قراءة فقط (Read-Only SQL / WITH NOLOCK) ولا تُعدّل أي سجل في برنامج الصيدلية، وتبقى جميع البيانات محلية 100% على جهازك.'
+              : 'The E-Stock SQL Bridge runs strictly Read-Only with NOLOCK and keeps 100% of branch data local on your machine.'}
           </span>
         </div>
       </div>

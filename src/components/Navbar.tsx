@@ -75,6 +75,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   const inventoryNavItems = [
     { id: 'inventory_main', label: isAr ? 'تحليل الأصناف والتوريد' : 'Items & Restock' },
     { id: 'inventory_deadstock', label: isAr ? 'صفحة الرواكد وتفاصيلها' : 'Dead Stock Details' },
+    { id: 'inventory_prices', label: isAr ? 'تحليل الأسعار والهوامش' : 'Prices & Margins' },
     { id: 'pivot', label: t.nav.pivot },
     { id: 'table', label: t.nav.dataViewer },
   ];
@@ -152,9 +153,13 @@ export const Navbar: React.FC<NavbarProps> = ({
                   }`}
                 />
                 <span>
-                  {serverStatus?.syncOnline
+                  {serverStatus?.syncOnline || serverStatus?.estockBridge
                     ? branchName
-                      ? `${branchName} (v${serverStatus.runningVersion || '3.4.0'})`
+                      ? `${branchName} (${serverStatus?.estockBridge && serverStatus.serverId === 'estock-datasolu-bridge' ? 'E-Stock' : `v${serverStatus.runningVersion || '3.4.0'}`})`
+                      : serverStatus?.estockBridge && !serverStatus?.syncOnline
+                      ? isAr
+                        ? 'جسر E-Stock متصل'
+                        : 'E-Stock Bridge Online'
                       : isAr
                       ? `متصل v${serverStatus.runningVersion || '3.4.0'}`
                       : `Online v${serverStatus.runningVersion || '3.4.0'}`

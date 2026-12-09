@@ -32,6 +32,7 @@ interface ItemMovementCardModalProps {
   initialItem: ProductAnalyticsItem | null;
   allItems: ProductAnalyticsItem[];
   extensionReady: boolean;
+  sourceSystem?: 'juleb' | 'estock' | 'excel';
   onCardLoaded?: (card: ItemMovementCardData) => void;
 }
 
@@ -113,6 +114,7 @@ export const ItemMovementCardModal: React.FC<ItemMovementCardModalProps> = ({
   initialItem,
   allItems,
   extensionReady,
+  sourceSystem,
   onCardLoaded,
 }) => {
   const { language } = useI18n();
@@ -171,6 +173,7 @@ export const ItemMovementCardModal: React.FC<ItemMovementCardModalProps> = ({
       productName: !isCode ? qText : item?.itemName,
       barcode: isCode ? qText : item?.barcode,
       daysBack: days,
+      sourceSystem,
       fallbackItem: item,
     });
     setLoading(false);
@@ -571,20 +574,24 @@ export const ItemMovementCardModal: React.FC<ItemMovementCardModalProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span
                   className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-extrabold border ${
-                    cardData.source === 'juleb_live'
+                    cardData.source === 'juleb_live' || cardData.source === 'estock_live'
                       ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
                       : 'bg-amber-50 dark:bg-amber-950/60 border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300'
                   }`}
                 >
                   <CheckCircle2 className="w-3.5 h-3.5" />
                   <span>
-                    {cardData.source === 'juleb_live'
+                    {cardData.source === 'estock_live'
+                      ? isAr
+                        ? 'بيانات حية مباشرة من E-Stock SQL (توريد + تحويلات + مبيعات + رصيد)'
+                        : 'Live E-Stock SQL Ledger (Supply + Transfers + Sales)'
+                      : cardData.source === 'juleb_live'
                       ? isAr
                         ? 'بيانات حركة مخزنية مباشرة من جوليب (توريد + تحويلات + مبيعات + رصيد)'
                         : 'Live Juleb Stock Ledger (Supply + Transfers + Sales)'
                       : isAr
-                      ? 'من المبيعات اليومية المحفوظة (افتح جوليب لسحب التوريد والتحويلات المباشرة)'
-                      : 'From cached daily sales (open Juleb for live receipts & transfers)'}
+                      ? 'من المبيعات اليومية المحفوظة (افتح جوليب أو أداة E-Stock لسحب التوريد والتحويلات المباشرة)'
+                      : 'From cached daily sales (connect Juleb or E-Stock for live receipts & transfers)'}
                   </span>
                 </span>
 

@@ -337,11 +337,32 @@ export interface JulebBranchSalesSummary {
   cashierCount?: number;
 }
 
+export interface PriceChangeEntry {
+  productId: number | string;
+  productName: string;
+  code?: string;
+  barcode?: string;
+  category?: string;
+  changeDate: string; // YYYY-MM-DD
+  changeType: 'sale_price' | 'cost_price' | 'both';
+  oldSalePrice?: number | null;
+  newSalePrice?: number | null;
+  saleChangePct?: number | null;
+  oldCostPrice?: number | null;
+  newCostPrice?: number | null;
+  costChangePct?: number | null;
+  currentSalePrice?: number | null;
+  currentCostPrice?: number | null;
+  currentStock?: number | null;
+  source?: string;
+}
+
 export interface BranchAnalyticsSnapshot {
   version?: number;
   updatedAt?: number;
   syncedAt?: number;
   syncedAtIso?: string;
+  sourceSystem?: 'juleb' | 'estock' | 'excel';
   branchName?: string;
   periodDays: number;
   lookbackReceiptDays?: number;
@@ -364,6 +385,7 @@ export interface BranchAnalyticsSnapshot {
   dailyCashierSales?: JulebDailyCashierSale[];
   paymentMethodTotals?: JulebPaymentMethodSummary[];
   salesSummary?: JulebBranchSalesSummary;
+  priceChanges?: PriceChangeEntry[];
 }
 
 export interface ItemMovementLedgerEntry {
@@ -420,7 +442,64 @@ export interface ItemMovementCardData {
     transferOut?: number;
     otherOut?: number;
   }[];
-  source?: 'juleb_live' | 'local_snapshot';
+  source?: 'juleb_live' | 'estock_live' | 'local_snapshot';
+}
+
+export interface EStockTableMapping {
+  table: string;
+  columns: Record<string, string>;
+}
+
+export interface EStockSchemaMap {
+  items?: EStockTableMapping | null;
+  stock?: EStockTableMapping | null;
+  salesHeader?: EStockTableMapping | null;
+  salesDetails?: EStockTableMapping | null;
+  purchasesHeader?: EStockTableMapping | null;
+  purchasesDetails?: EStockTableMapping | null;
+  users?: EStockTableMapping | null;
+  transfers?: EStockTableMapping | null;
+}
+
+export interface EStockConfigPayload {
+  server: string;
+  authMode: 'windows' | 'sql';
+  username?: string;
+  password?: string;
+  database: string;
+  branchName: string;
+  periodDays: number;
+  autoSyncMinutes: number;
+  currencySymbol: string;
+  schemaMap?: EStockSchemaMap;
+}
+
+export interface EStockBridgeStatus {
+  ok: boolean;
+  version?: string;
+  port?: number;
+  pushToUnifiedServer?: boolean;
+  detectedInstances: string[];
+  configured: boolean;
+  config?: (Omit<EStockConfigPayload, 'password'> & { hasPassword?: boolean }) | null;
+  mappedSummary?: Record<string, string | null>;
+  lastSyncAt?: number;
+  lastSyncError?: string | null;
+  lastProductsCount?: number;
+  lastDailySalesCount?: number;
+  lastPriceChangesCount?: number;
+  autoSyncMinutes?: number;
+}
+
+export interface EStockDiscoverResult {
+  ok: boolean;
+  error?: string;
+  server: string;
+  databases: string[];
+  selectedDatabase: string;
+  tables: { name: string; schema: string; columns: string[] }[];
+  suggestedMap: EStockSchemaMap;
+  tableCounts?: Record<string, number>;
 }
 
 export interface UnifiedServerStatus {
@@ -429,8 +508,14 @@ export interface UnifiedServerStatus {
   extensionReady: boolean;
   extensionVersion: string | null;
   runningVersion: string | null;
+  serverId?: string | null;
   isUnified: boolean;
   analyticsBridge: boolean;
+  estockBridge?: boolean;
+  estockBaseUrl?: string | null;
+  estockConfigured?: boolean;
+  estockDatabase?: string | null;
+  estockServer?: string | null;
   printerName: string;
   baseUrl: string;
 }

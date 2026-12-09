@@ -1020,6 +1020,7 @@ export const DeadStockAnalysisPage: React.FC<DeadStockAnalysisPageProps> = ({
         initialItem={selectedCardItem}
         allItems={allItems}
         extensionReady={extensionReady}
+        sourceSystem={liveSnapshot?.sourceSystem}
         onCardLoaded={handleCardLoaded}
       />
     </div>
