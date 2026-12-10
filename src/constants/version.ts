@@ -1,6 +1,6 @@
-export const APP_VERSION = 'v3.3.0';
-export const APP_VERSION_NUMBER = '3.3.0';
-export const APP_LAST_UPDATED = '2026-12-09';
+export const APP_VERSION = 'v3.3.1';
+export const APP_VERSION_NUMBER = '3.3.1';
+export const APP_LAST_UPDATED = '2026-12-10';
 
 export interface VersionChangelogItem {
   version: string;
@@ -12,6 +12,20 @@ export interface VersionChangelogItem {
 }
 
 export const VERSION_CHANGELOG: VersionChangelogItem[] = [
+  {
+    version: 'v3.3.1',
+    date: '2026-12-10',
+    titleAr: 'دعم أصيل لقاعدة بيانات E-Stock (Modern-Soft) + استعادة النسخة الاحتياطية (.bak) بضغطة واحدة',
+    titleEn: 'Native Modern-Soft E-Stock SQL Engine + 1-Click .bak Backup Restore',
+    highlightsAr: [
+      'قراءة مباشرة ودقيقة لجداول Modern-Soft E-Stock الحقيقية: الأصناف والأرصدة، فواتير المبيعات والكاشير وطرق الدفع، فواتير الشراء وتواريخ التوريد، سجل تغيّرات الأسعار (Product_Changes)، وكارت حركة الصنف التفصيلي (Product_amount_Change).',
+      'إضافة ميزة استعادة النسخة الاحتياطية (.bak) بضغطة واحدة داخل أداة EStock_DataSolu_Bridge.bat وصفحة دليل السيرفر دون الحاجة لكلمة سر SQL السيرفر الأصلي.',
+    ],
+    highlightsEn: [
+      'Native queries for Modern-Soft E-Stock tables including Product_Changes price history and Product_amount_Change full ledger.',
+      '1-click .bak backup restore endpoint & Setup Guide UI allowing instant local SQL Express analysis without needing production SQL credentials.',
+    ],
+  },
   {
     version: 'v3.3.0',
     date: '2026-12-09',

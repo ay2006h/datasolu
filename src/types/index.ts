@@ -497,6 +497,9 @@ export interface EStockDiscoverResult {
   server: string;
   databases: string[];
   selectedDatabase: string;
+  isModernSoftEStock?: boolean;
+  detectedBranchName?: string;
+  detectedCurrency?: string;
   tables: { name: string; schema: string; columns: string[] }[];
   suggestedMap: EStockSchemaMap;
   tableCounts?: Record<string, number>;

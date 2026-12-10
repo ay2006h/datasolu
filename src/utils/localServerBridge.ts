@@ -511,6 +511,48 @@ export async function triggerEStockSync(periodDays?: number): Promise<{
   }
 }
 
+export async function restoreEStockBackup(payload: {
+  bakPath: string;
+  server?: string;
+  authMode?: 'windows' | 'sql';
+  username?: string;
+  password?: string;
+  targetDatabase?: string;
+  periodDays?: number;
+  autoSync?: boolean;
+}): Promise<{
+  ok: boolean;
+  server?: string;
+  database?: string;
+  branchName?: string;
+  currencySymbol?: string;
+  discovered?: EStockDiscoverResult;
+  productsCount?: number;
+  dailySalesCount?: number;
+  priceChangesCount?: number;
+  snapshot?: BranchAnalyticsSnapshot | null;
+  error?: string;
+}> {
+  const base = await resolveEStockBaseUrl();
+  if (!base) {
+    return { ok: false, error: 'أداة ربط E-Stock غير مشغّلة (8080/8081). شغّل EStock_DataSolu_Bridge.bat أولاً.' };
+  }
+  try {
+    const r = await fetchWithTimeout(
+      `${base}/api/estock/restore-backup`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoSync: true, ...payload }),
+      },
+      180000
+    );
+    return await r.json();
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'فشل استعادة النسخة الاحتياطية .bak.' };
+  }
+}
+
 export function getEStockSchemaExportUrl(): string {
   return `${lastDiscoveredEStockBase}/api/estock/schema-export`;
 }

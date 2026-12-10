@@ -19,7 +19,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 $bridgeId = "estock-datasolu-bridge"
-$bridgeVersion = "1.0.0"
+$bridgeVersion = "1.1.0"
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 $cfgDir = Join-Path $env:APPDATA "EStock_DataSolu_Bridge"
@@ -37,9 +37,38 @@ function New-JsonSerializer {
     return $js
 }
 
+function Unwrap-ClrObject($obj) {
+    if ($null -eq $obj -or $obj -is [DBNull]) { return $null }
+    $obj = $obj.psobject.BaseObject
+    if ($null -eq $obj -or $obj -is [DBNull]) { return $null }
+    if ($obj -is [string]) { return ([string]$obj) }
+    if ($obj.GetType().IsPrimitive -or $obj -is [decimal] -or $obj -is [DateTime] -or $obj -is [bool]) {
+        return $obj
+    }
+    if ($obj -is [System.Collections.IDictionary]) {
+        $ht = New-Object System.Collections.Hashtable
+        foreach ($k in $obj.Keys) {
+            $ht[[string]$k] = (Unwrap-ClrObject $obj[$k])
+        }
+        return $ht
+    }
+    if ($obj -is [System.Collections.IEnumerable]) {
+        $arr = New-Object System.Collections.ArrayList
+        foreach ($item in $obj) {
+            [void]$arr.Add((Unwrap-ClrObject $item))
+        }
+        return ,$arr
+    }
+    return $obj
+}
+
 function ConvertTo-DeepJson($obj) {
     $js = New-JsonSerializer
-    return $js.Serialize($obj)
+    try {
+        return $js.Serialize($obj)
+    } catch {
+        return $js.Serialize((Unwrap-ClrObject $obj))
+    }
 }
 
 function ConvertFrom-DeepJson([string]$jsonText) {
@@ -285,7 +314,7 @@ function Get-LocalSqlInstances {
     return @($list.ToArray())
 }
 
-function Build-ReadOnlyConnString([hashtable]$cfg, [string]$dbOverride = $null) {
+function Build-ReadOnlyConnString([System.Collections.IDictionary]$cfg, [string]$dbOverride = $null) {
     $builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
     $srv = if ($cfg -and $cfg["server"]) { [string]$cfg["server"] } else { ".\SQLEXPRESS" }
     $builder["Data Source"] = $srv
@@ -306,7 +335,7 @@ function Build-ReadOnlyConnString([hashtable]$cfg, [string]$dbOverride = $null) 
     return $builder.ConnectionString
 }
 
-function Invoke-SqlQuery($connStr, [string]$sql, [hashtable]$params = $null, [int]$timeoutSec = 30) {
+function Invoke-SqlQuery($connStr, [string]$sql, [System.Collections.IDictionary]$params = $null, [int]$timeoutSec = 30) {
     $conn = New-Object System.Data.SqlClient.SqlConnection($connStr)
     $cmd = New-Object System.Data.SqlClient.SqlCommand($sql, $conn)
     $cmd.CommandTimeout = $timeoutSec
@@ -322,7 +351,7 @@ function Invoke-SqlQuery($connStr, [string]$sql, [hashtable]$params = $null, [in
     try {
         $conn.Open()
         [void]$da.Fill($dt)
-        return $dt
+        return ,$dt
     } finally {
         try { $da.Dispose() } catch {}
         try { $cmd.Dispose() } catch {}
@@ -584,7 +613,72 @@ function Build-SuggestedSchemaMap($tablesList) {
     return $map
 }
 
-function Invoke-DiscoverDatabase([hashtable]$payload) {
+function Test-IsModernSoftEStock([string]$connStr) {
+    try {
+        $dt = Invoke-SqlQuery $connStr @"
+SELECT COUNT(*) AS C FROM INFORMATION_SCHEMA.TABLES WITH (NOLOCK)
+WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME IN ('Products','Product_Amount','Sales_header','Sales_details','Purchase_header','Purchase_details')
+"@ $null 10
+        if ($dt.Rows.Count -gt 0 -and [int]$dt.Rows[0]["C"] -ge 5) { return $true }
+    } catch {}
+    return $false
+}
+
+function Build-ModernSoftSchemaMap($tablesList) {
+    return @{
+        items = @{
+            table = "Products"
+            columns = @{
+                id = "product_id"; name = "product_name_ar"; code = "product_code"; barcode = "product_int_code";
+                category = "group_id"; salePrice = "sell_price"; costPrice = "buy_price"; stock = ""; createdDate = "insert_date"
+            }
+        }
+        stock = @{
+            table = "Product_Amount"
+            columns = @{ itemId = "product_id"; qty = "amount"; storeId = "store_id" }
+        }
+        salesHeader = @{
+            table = "Sales_header"
+            columns = @{
+                id = "sales_id"; date = "insert_date"; total = "total_bill_net"; discount = "total_disc_money";
+                cashierId = "cashier_id"; cashierName = ""; paymentType = "class"; isReturn = "back"
+            }
+        }
+        salesDetails = @{
+            table = "Sales_details"
+            columns = @{
+                invoiceId = "sales_id"; itemId = "product_id"; qty = "amount"; unitPrice = "sell_price";
+                unitCost = "buy_price"; lineTotal = "total_sell"; discount = "disc_money"
+            }
+        }
+        purchasesHeader = @{
+            table = "Purchase_header"
+            columns = @{
+                id = "purchase_id"; date = "insert_date"; supplierName = ""; total = "total_bill"; isReturn = "back"
+            }
+        }
+        purchasesDetails = @{
+            table = "Purchase_details"
+            columns = @{
+                invoiceId = "purchase_id"; itemId = "product_id"; qty = "amount";
+                unitCost = "buy_price"; unitSalePrice = "sell_price"; lineTotal = ""
+            }
+        }
+        users = @{
+            table = "Employee"
+            columns = @{ id = "emp_id"; name = "emp_name_ar" }
+        }
+        transfers = @{
+            table = "Product_amount_Change"
+            columns = @{
+                id = "id"; date = "insert_date"; itemId = "product_id"; qty = "new_amount";
+                direction = "form_type"; fromStore = "store_id"; toStore = ""; reference = "form_notice"
+            }
+        }
+    }
+}
+
+function Invoke-DiscoverDatabase([System.Collections.IDictionary]$payload) {
     $srv = if ($payload["server"]) { [string]$payload["server"] } else { ".\SQLEXPRESS" }
     $masterConn = Build-ReadOnlyConnString $payload "master"
     $dbDt = Invoke-SqlQuery $masterConn "SELECT name FROM sys.databases WITH (NOLOCK) WHERE database_id > 4 AND state = 0 ORDER BY name"
@@ -611,6 +705,7 @@ function Invoke-DiscoverDatabase([hashtable]$payload) {
                     if ($tn -match 'item|product|drug|medicine') { $score += 30 }
                     if ($tn -match 'sale|invoice|pos|bill') { $score += 30 }
                     if ($tn -match 'purch|buy|stock|store|balance') { $score += 20 }
+                    if ($tn -eq 'product_amount_change' -or $tn -eq 'product_changes') { $score += 40 }
                 }
             } catch {}
             if ($score -gt $bestScore) { $bestScore = $score; $bestDb = $candDb }
@@ -619,6 +714,8 @@ function Invoke-DiscoverDatabase([hashtable]$payload) {
     }
 
     $dbConn = Build-ReadOnlyConnString $payload $selectedDb
+    $isMs = Test-IsModernSoftEStock $dbConn
+
     $colDt = Invoke-SqlQuery $dbConn @"
 SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE
 FROM INFORMATION_SCHEMA.COLUMNS WITH (NOLOCK)
@@ -652,7 +749,16 @@ ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION
         }
     }
 
-    $suggested = Build-SuggestedSchemaMap $tablesOut
+    $suggested = if ($isMs) { Build-ModernSoftSchemaMap $tablesOut } else { Build-SuggestedSchemaMap $tablesOut }
+    $detectedBranchName = $null
+    $detectedCurrency = $null
+    if ($isMs) {
+        $detectedCurrency = "ج.م"
+        try {
+            $bDt = Invoke-SqlQuery $dbConn "SELECT TOP 1 ISNULL(NULLIF(LTRIM(RTRIM(com_name_ar)),''), LTRIM(RTRIM(com_name_en))) AS bn FROM co_inf WITH (NOLOCK)" $null 10
+            if ($bDt.Rows.Count -gt 0) { $detectedBranchName = Convert-DbStr $bDt.Rows[0]["bn"] }
+        } catch {}
+    }
 
     $counts = @{}
     foreach ($role in @("items", "salesHeader", "salesDetails", "purchasesHeader", "purchasesDetails", "stock", "transfers")) {
@@ -673,13 +779,16 @@ ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION
         server = $srv
         databases = $dbs
         selectedDatabase = $selectedDb
+        isModernSoftEStock = $isMs
+        detectedBranchName = $detectedBranchName
+        detectedCurrency = $detectedCurrency
         tables = $tablesOut
         suggestedMap = $suggested
         tableCounts = $counts
     }
 }
 
-function Persist-SnapshotFiles([hashtable]$snapshotObj) {
+function Persist-SnapshotFiles([System.Collections.IDictionary]$snapshotObj) {
     $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     if (-not $snapshotObj.ContainsKey("updatedAt")) { $snapshotObj["updatedAt"] = $nowMs }
     $jsonOut = ConvertTo-DeepJson $snapshotObj
@@ -728,18 +837,724 @@ function Persist-SnapshotFiles([hashtable]$snapshotObj) {
     return $nowMs
 }
 
+function Invoke-ModernSoftSync([System.Collections.IDictionary]$cfg, [string]$connStr, [int]$periodDays) {
+    $lookbackReceiptDays = [Math]::Max(730, $periodDays)
+
+    # 1. Dynamic Anchor End Date (from latest sale date in Sales_header so backups work accurately)
+    $anchorDt = [DateTime]::Today
+    try {
+        $maxDtTbl = Invoke-SqlQuery $connStr "SELECT MAX(insert_date) AS maxd FROM Sales_header WITH (NOLOCK) WHERE insert_date IS NOT NULL" $null 15
+        if ($maxDtTbl.Rows.Count -gt 0 -and -not ($maxDtTbl.Rows[0]["maxd"] -is [DBNull])) {
+            $anchorDt = ([DateTime]$maxDtTbl.Rows[0]["maxd"]).Date
+        }
+    } catch {}
+    $startDt = $anchorDt.AddDays(-($periodDays - 1))
+    $endExclDt = $anchorDt.AddDays(1)
+    $recStartDt = $anchorDt.AddDays(-$lookbackReceiptDays)
+    $startStr = $startDt.ToString("yyyy-MM-dd")
+    $endStr = $anchorDt.ToString("yyyy-MM-dd")
+
+    # 2. Branch Name & Currency from co_inf
+    $branchName = Convert-DbStr $cfg["branchName"]
+    if (-not $branchName -or $branchName -eq "فرع E-Stock") {
+        try {
+            $coDt = Invoke-SqlQuery $connStr "SELECT TOP 1 ISNULL(NULLIF(LTRIM(RTRIM(com_name_ar)),''), LTRIM(RTRIM(com_name_en))) AS bn FROM co_inf WITH (NOLOCK)" $null 10
+            if ($coDt.Rows.Count -gt 0) {
+                $dbBn = Convert-DbStr $coDt.Rows[0]["bn"]
+                if ($dbBn) { $branchName = $dbBn }
+            }
+        } catch {}
+    }
+    if (-not $branchName) { $branchName = "فرع E-Stock" }
+    $currSym = if ($cfg["currencySymbol"] -and $cfg["currencySymbol"] -ne "ر.س") { [string]$cfg["currencySymbol"] } else { "ج.م" }
+
+    # 3. Active Branch Products (Stock > 0 OR sold in period OR purchased in lookback) + Categories + Stock
+    $prodSql = @"
+;WITH StockAgg AS (
+    SELECT product_id, SUM(ISNULL(CAST(amount AS FLOAT), 0)) AS on_hand
+    FROM Product_Amount WITH (NOLOCK)
+    GROUP BY product_id
+),
+SoldInPeriod AS (
+    SELECT DISTINCT sd.product_id
+    FROM Sales_details sd WITH (NOLOCK)
+    INNER JOIN Sales_header sh WITH (NOLOCK) ON sd.sales_id = sh.sales_id
+    WHERE sh.insert_date >= @startDate AND sh.insert_date < @endExcl AND ISNULL(sd.back,'0') = '0'
+),
+PurchasedRecent AS (
+    SELECT DISTINCT pd.product_id
+    FROM Purchase_details pd WITH (NOLOCK)
+    INNER JOIN Purchase_header ph WITH (NOLOCK) ON pd.purchase_id = ph.purchase_id
+    WHERE COALESCE(ph.bill_date, ph.insert_date) >= @recStart
+)
+SELECT
+    CAST(p.product_id AS BIGINT) AS pid,
+    ISNULL(NULLIF(LTRIM(RTRIM(p.product_name_ar)),''), LTRIM(RTRIM(p.product_name_en))) AS pname,
+    LTRIM(RTRIM(ISNULL(p.product_code,''))) AS pcode,
+    COALESCE(
+        NULLIF(LTRIM(RTRIM(p.product_int_code)),''),
+        NULLIF(LTRIM(RTRIM(p.product_int_code1)),''),
+        LTRIM(RTRIM(ISNULL(p.product_code,'')))
+    ) AS pbarcode,
+    ISNULL(NULLIF(LTRIM(RTRIM(g.group_name_ar)),''), N'عام') AS pcat,
+    ISNULL(CAST(p.sell_price AS FLOAT), 0) AS psale,
+    ISNULL(CAST(p.buy_price AS FLOAT), 0) AS pcost,
+    ISNULL(sa.on_hand, 0) AS pstock,
+    p.insert_date AS pcreated
+FROM Products p WITH (NOLOCK)
+LEFT JOIN Product_groups g WITH (NOLOCK) ON p.group_id = g.group_id
+LEFT JOIN StockAgg sa ON p.product_id = sa.product_id
+LEFT JOIN SoldInPeriod sp ON p.product_id = sp.product_id
+LEFT JOIN PurchasedRecent pr ON p.product_id = pr.product_id
+WHERE ISNULL(p.deleted,'1') = '1'
+  AND (ISNULL(sa.on_hand, 0) > 0 OR sp.product_id IS NOT NULL OR pr.product_id IS NOT NULL)
+"@
+    $prodDt = Invoke-SqlQuery $connStr $prodSql @{ "@startDate" = $startDt; "@endExcl" = $endExclDt; "@recStart" = $recStartDt } 90
+
+    $prodById = @{}
+    $productsList = New-Object 'System.Collections.Generic.List[hashtable]'
+    foreach ($r in $prodDt.Rows) {
+        $pidNum = [int64](Convert-DbNum $r["pid"])
+        if ($pidNum -le 0) { continue }
+        $pname = Convert-DbStr $r["pname"]
+        if (-not $pname) { continue }
+        $pcode = Convert-DbStr $r["pcode"]
+        $pbar = Convert-DbStr $r["pbarcode"]
+        if (-not $pcode) { $pcode = [string]$pidNum }
+        $stk = [Math]::Round((Convert-DbNum $r["pstock"]), 3)
+        $pObj = @{
+            id = $pidNum
+            name = $pname
+            code = $pcode
+            barcode = $pbar
+            category = if (Convert-DbStr $r["pcat"]) { Convert-DbStr $r["pcat"] } else { "عام" }
+            salePrice = [Math]::Round((Convert-DbNum $r["psale"]), 2)
+            costPrice = [Math]::Round((Convert-DbNum $r["pcost"]), 2)
+            onHand = $stk
+            available = $stk
+            createdDate = Convert-DbDateStr $r["pcreated"]
+            firstReceiptDate = $null
+            lastReceiptDate = $null
+            lastSaleDate = $null
+            receiptCount = 0
+            totalReceivedQty = 0.0
+        }
+        $prodById[[string]$pidNum] = $pObj
+        [void]$productsList.Add($pObj)
+    }
+
+    # 4. Full Receipt Dates History (firstReceiptDate, lastReceiptDate, receiptCount, totalReceivedQty)
+    try {
+        $recAggSql = @"
+SELECT
+    CAST(pd.product_id AS BIGINT) AS pid,
+    CONVERT(VARCHAR(10), MIN(COALESCE(ph.bill_date, ph.insert_date)), 23) AS first_rec,
+    CONVERT(VARCHAR(10), MAX(COALESCE(ph.bill_date, ph.insert_date)), 23) AS last_rec,
+    COUNT(*) AS rec_cnt,
+    SUM(ISNULL(CAST(pd.amount AS FLOAT), 0)) AS rec_qty
+FROM Purchase_details pd WITH (NOLOCK)
+INNER JOIN Purchase_header ph WITH (NOLOCK) ON pd.purchase_id = ph.purchase_id
+WHERE ISNULL(pd.amount, 0) > 0 AND ISNULL(ph.back, '0') = '0' AND COALESCE(ph.bill_date, ph.insert_date) IS NOT NULL
+GROUP BY pd.product_id
+"@
+        $recDt = Invoke-SqlQuery $connStr $recAggSql $null 60
+        foreach ($rr in $recDt.Rows) {
+            $k = [string]([int64](Convert-DbNum $rr["pid"]))
+            if ($prodById.ContainsKey($k)) {
+                $pObj = $prodById[$k]
+                $pObj["firstReceiptDate"] = Convert-DbDateStr $rr["first_rec"]
+                $pObj["lastReceiptDate"] = Convert-DbDateStr $rr["last_rec"]
+                $pObj["receiptCount"] = [int](Convert-DbNum $rr["rec_cnt"])
+                $pObj["totalReceivedQty"] = [Math]::Round((Convert-DbNum $rr["rec_qty"]), 3)
+            }
+        }
+    } catch {}
+
+    # 5. Full Last Sale Date History (for exact Dead Stock Unsold Days)
+    try {
+        $lsSql = @"
+SELECT
+    CAST(sd.product_id AS BIGINT) AS pid,
+    CONVERT(VARCHAR(10), MAX(sh.insert_date), 23) AS last_sale
+FROM Sales_details sd WITH (NOLOCK)
+INNER JOIN Sales_header sh WITH (NOLOCK) ON sd.sales_id = sh.sales_id
+WHERE ISNULL(sd.amount, 0) > 0 AND ISNULL(sd.back, '0') = '0' AND sh.insert_date IS NOT NULL
+GROUP BY sd.product_id
+"@
+        $lsDt = Invoke-SqlQuery $connStr $lsSql $null 60
+        foreach ($lr in $lsDt.Rows) {
+            $k = [string]([int64](Convert-DbNum $lr["pid"]))
+            $ls = Convert-DbDateStr $lr["last_sale"]
+            if ($ls -and $prodById.ContainsKey($k)) {
+                $prodById[$k]["lastSaleDate"] = $ls
+            }
+        }
+    } catch {}
+
+    # 6. Daily Item Sales in Period
+    $dailyItemsOut = New-Object 'System.Collections.Generic.List[hashtable]'
+    $sdSql = @"
+SELECT
+    CAST(sd.product_id AS BIGINT) AS pid,
+    CONVERT(VARCHAR(10), sh.insert_date, 23) AS dstr,
+    SUM(ISNULL(CAST(sd.amount AS FLOAT), 0)) AS qty,
+    SUM(ISNULL(CAST(sd.total_sell AS FLOAT), ISNULL(CAST(sd.amount AS FLOAT),0) * ISNULL(CAST(sd.sell_price AS FLOAT),0))) AS rev,
+    SUM(ISNULL(CAST(sd.amount AS FLOAT), 0) * CASE
+        WHEN ISNULL(CAST(sd.buy_price AS FLOAT), 0) > 0 AND CAST(sd.buy_price AS FLOAT) < ISNULL(CAST(sd.sell_price AS FLOAT), 999999)
+        THEN CAST(sd.buy_price AS FLOAT)
+        ELSE ISNULL(CAST(p.buy_price AS FLOAT), 0)
+    END) AS cost_sum,
+    COUNT(*) AS tx_cnt
+FROM Sales_details sd WITH (NOLOCK)
+INNER JOIN Sales_header sh WITH (NOLOCK) ON sd.sales_id = sh.sales_id
+INNER JOIN Products p WITH (NOLOCK) ON sd.product_id = p.product_id
+WHERE sh.insert_date >= @startDate AND sh.insert_date < @endExcl
+  AND ISNULL(sd.back, '0') = '0' AND ISNULL(sd.amount, 0) > 0
+GROUP BY sd.product_id, CONVERT(VARCHAR(10), sh.insert_date, 23)
+"@
+    $sdDt = Invoke-SqlQuery $connStr $sdSql @{ "@startDate" = $startDt; "@endExcl" = $endExclDt } 90
+    foreach ($sr in $sdDt.Rows) {
+        $pidNum = [int64](Convert-DbNum $sr["pid"])
+        $k = [string]$pidNum
+        $dstr = Convert-DbStr $sr["dstr"]
+        if (-not $dstr -or -not $prodById.ContainsKey($k)) { continue }
+        [void]$dailyItemsOut.Add(@{
+            p = $pidNum
+            d = $dstr
+            q = [Math]::Round((Convert-DbNum $sr["qty"]), 3)
+            r = [Math]::Round((Convert-DbNum $sr["rev"]), 2)
+            c = [Math]::Round((Convert-DbNum $sr["cost_sum"]), 2)
+            n = [Math]::Max(1, [int](Convert-DbNum $sr["tx_cnt"]))
+        })
+    }
+
+    # 7. Daily Branch Totals, Cashiers & Payment Methods from Sales_header
+    $shSql = @"
+SELECT
+    CONVERT(VARCHAR(10), sh.insert_date, 23) AS dstr,
+    ISNULL(CAST(sh.total_bill_net AS FLOAT), ISNULL(CAST(sh.total_bill AS FLOAT), 0)) AS inv_val,
+    ISNULL(CAST(sh.bill_cash AS FLOAT), 0) AS cash_val,
+    ISNULL(CAST(sh.network_money AS FLOAT), 0) AS net_val,
+    ISNULL(sh.class, 0) AS sale_cls,
+    ISNULL(NULLIF(LTRIM(RTRIM(e.emp_name_ar)),''), ISNULL(NULLIF(LTRIM(RTRIM(sh.cashier_id)),''), N'الصيدلية الرئيسية')) AS cashier_name
+FROM Sales_header sh WITH (NOLOCK)
+LEFT JOIN Employee e WITH (NOLOCK) ON TRY_CAST(sh.cashier_id AS DECIMAL(18,0)) = e.emp_id
+WHERE sh.insert_date >= @startDate AND sh.insert_date < @endExcl
+  AND ISNULL(sh.back, '0') = '0'
+"@
+    $shDt = Invoke-SqlQuery $connStr $shSql @{ "@startDate" = $startDt; "@endExcl" = $endExclDt } 90
+
+    $dailyBranchMap = @{}
+    $dailyCashierMap = @{}
+    $cashierAggMap = @{}
+    $paymentAggMap = @{}
+    $minOrderVal = $null; $maxOrderVal = $null
+
+    foreach ($hr in $shDt.Rows) {
+        $dstr = Convert-DbStr $hr["dstr"]
+        if (-not $dstr) { continue }
+        $invVal = Convert-DbNum $hr["inv_val"]
+        $cashVal = Convert-DbNum $hr["cash_val"]
+        $netVal = Convert-DbNum $hr["net_val"]
+        $cls = [int](Convert-DbNum $hr["sale_cls"])
+        $cName = Convert-DbStr $hr["cashier_name"]
+        if (-not $cName) { $cName = "الصيدلية الرئيسية" }
+
+        if (-not $dailyBranchMap.ContainsKey($dstr)) {
+            $dailyBranchMap[$dstr] = @{ date = $dstr; orders = 0; revenue = 0.0; minOrder = $null; maxOrder = $null }
+        }
+        $db = $dailyBranchMap[$dstr]
+        $db["orders"] = [int]$db["orders"] + 1
+        $db["revenue"] = [double]$db["revenue"] + $invVal
+        if ($invVal -gt 0) {
+            if ($null -eq $db["minOrder"] -or $invVal -lt $db["minOrder"]) { $db["minOrder"] = $invVal }
+            if ($null -eq $db["maxOrder"] -or $invVal -gt $db["maxOrder"]) { $db["maxOrder"] = $invVal }
+            if ($null -eq $minOrderVal -or $invVal -lt $minOrderVal) { $minOrderVal = $invVal }
+            if ($null -eq $maxOrderVal -or $invVal -gt $maxOrderVal) { $maxOrderVal = $invVal }
+        }
+
+        $dcKey = "$dstr|$cName"
+        if (-not $dailyCashierMap.ContainsKey($dcKey)) {
+            $dailyCashierMap[$dcKey] = @{ date = $dstr; cashier = $cName; orders = 0; revenue = 0.0 }
+        }
+        $dailyCashierMap[$dcKey]["orders"] = [int]$dailyCashierMap[$dcKey]["orders"] + 1
+        $dailyCashierMap[$dcKey]["revenue"] = [double]$dailyCashierMap[$dcKey]["revenue"] + $invVal
+
+        if ($netVal -gt 0) {
+            $pmName = "شبكة / فيزا (Network)"
+            $isCash = $false
+        } elseif ($cls -eq 1 -or ($cashVal -le 0 -and $invVal -gt 0)) {
+            $pmName = "آجل / تعاقد / دليفري"
+            $isCash = $false
+        } else {
+            $pmName = "نقدي / كاش (Cash)"
+            $isCash = $true
+        }
+        if (-not $paymentAggMap.ContainsKey($pmName)) {
+            $paymentAggMap[$pmName] = @{ method = $pmName; isCash = $isCash; count = 0; total = 0.0 }
+        }
+        $paymentAggMap[$pmName]["count"] = [int]$paymentAggMap[$pmName]["count"] + 1
+        $paymentAggMap[$pmName]["total"] = [double]$paymentAggMap[$pmName]["total"] + $invVal
+    }
+
+    # 8. Price Changes directly from Modern-Soft Product_Changes table
+    $priceChangesOut = New-Object 'System.Collections.Generic.List[hashtable]'
+    try {
+        $pcSql = @"
+;WITH StockAgg AS (
+    SELECT product_id, SUM(ISNULL(CAST(amount AS FLOAT), 0)) AS on_hand
+    FROM Product_Amount WITH (NOLOCK) GROUP BY product_id
+)
+SELECT TOP 500
+    CAST(pc.product_id AS BIGINT) AS pid,
+    ISNULL(NULLIF(LTRIM(RTRIM(p.product_name_ar)),''), LTRIM(RTRIM(p.product_name_en))) AS pname,
+    LTRIM(RTRIM(ISNULL(p.product_code,''))) AS pcode,
+    COALESCE(NULLIF(LTRIM(RTRIM(p.product_int_code)),''), LTRIM(RTRIM(ISNULL(p.product_code,'')))) AS pbarcode,
+    ISNULL(NULLIF(LTRIM(RTRIM(g.group_name_ar)),''), N'عام') AS pcat,
+    CONVERT(VARCHAR(10), pc.insert_date, 23) AS cdate,
+    ISNULL(CAST(pc.sell_price_old AS FLOAT), 0) AS s_old,
+    ISNULL(CAST(pc.sell_price AS FLOAT), 0) AS s_new,
+    ISNULL(CAST(pc.buy_price_old AS FLOAT), 0) AS c_old,
+    ISNULL(CAST(pc.buy_price AS FLOAT), 0) AS c_new,
+    ISNULL(CAST(p.sell_price AS FLOAT), 0) AS cur_sale,
+    ISNULL(CAST(p.buy_price AS FLOAT), 0) AS cur_cost,
+    ISNULL(sa.on_hand, 0) AS cur_stock
+FROM Product_Changes pc WITH (NOLOCK)
+INNER JOIN Products p WITH (NOLOCK) ON pc.product_id = p.product_id
+LEFT JOIN Product_groups g WITH (NOLOCK) ON p.group_id = g.group_id
+LEFT JOIN StockAgg sa ON p.product_id = sa.product_id
+WHERE (ISNULL(pc.sell_price,0) <> ISNULL(pc.sell_price_old,0) OR ISNULL(pc.buy_price,0) <> ISNULL(pc.buy_price_old,0))
+  AND pc.insert_date IS NOT NULL
+ORDER BY pc.insert_date DESC, pc.product_change_id DESC
+"@
+        $pcDt = Invoke-SqlQuery $connStr $pcSql $null 45
+        foreach ($r in $pcDt.Rows) {
+            $sOld = [Math]::Round((Convert-DbNum $r["s_old"]), 2)
+            $sNew = [Math]::Round((Convert-DbNum $r["s_new"]), 2)
+            $cOld = [Math]::Round((Convert-DbNum $r["c_old"]), 2)
+            $cNew = [Math]::Round((Convert-DbNum $r["c_new"]), 2)
+            $sChg = ($sOld -gt 0 -and $sNew -gt 0 -and [Math]::Abs($sNew - $sOld) -gt 0.01)
+            $cChg = ($cOld -gt 0 -and $cNew -gt 0 -and [Math]::Abs($cNew - $cOld) -gt 0.01)
+            if (-not $sChg -and -not $cChg) { continue }
+            $cType = if ($sChg -and $cChg) { "both" } elseif ($cChg) { "cost_price" } else { "sale_price" }
+            [void]$priceChangesOut.Add(@{
+                productId = [int64](Convert-DbNum $r["pid"])
+                productName = Convert-DbStr $r["pname"]
+                code = Convert-DbStr $r["pcode"]
+                barcode = Convert-DbStr $r["pbarcode"]
+                category = Convert-DbStr $r["pcat"]
+                changeDate = Convert-DbStr $r["cdate"]
+                changeType = $cType
+                oldSalePrice = if ($sChg) { $sOld } else { $null }
+                newSalePrice = if ($sChg) { $sNew } else { $null }
+                saleChangePct = if ($sChg) { [Math]::Round((($sNew - $sOld) / $sOld) * 100, 1) } else { $null }
+                oldCostPrice = if ($cChg) { $cOld } else { $null }
+                newCostPrice = if ($cChg) { $cNew } else { $null }
+                costChangePct = if ($cChg) { [Math]::Round((($cNew - $cOld) / $cOld) * 100, 1) } else { $null }
+                currentSalePrice = [Math]::Round((Convert-DbNum $r["cur_sale"]), 2)
+                currentCostPrice = [Math]::Round((Convert-DbNum $r["cur_cost"]), 2)
+                currentStock = [Math]::Round((Convert-DbNum $r["cur_stock"]), 3)
+                source = "estock_product_changes"
+            })
+        }
+    } catch {}
+
+    # Finalize Daily & Cashier Summaries
+    $dailyBranchOut = @()
+    $totalRev = 0.0; $totalOrders = 0; $highestDay = $null; $lowestDay = $null
+    foreach ($dKey in ($dailyBranchMap.Keys | Sort-Object)) {
+        $dStr = [string]$dKey
+        $db = $dailyBranchMap[$dStr]
+        $ord = [int]$db["orders"]; $rev = [Math]::Round([double]$db["revenue"], 2)
+        $avgO = if ($ord -gt 0) { [Math]::Round($rev / $ord, 2) } else { 0.0 }
+        $dailyBranchOut += @{
+            date = $dStr; orders = $ord; revenue = $rev; avgOrderValue = $avgO
+            minOrder = if ($null -ne $db["minOrder"]) { [Math]::Round([double]$db["minOrder"], 2) } else { $null }
+            maxOrder = if ($null -ne $db["maxOrder"]) { [Math]::Round([double]$db["maxOrder"], 2) } else { $null }
+        }
+        $totalRev += $rev; $totalOrders += $ord
+        if ($null -eq $highestDay -or $rev -gt $highestDay["revenue"]) { $highestDay = @{ date = $dStr; revenue = $rev; orders = $ord } }
+        if ($rev -gt 0 -and ($null -eq $lowestDay -or $rev -lt $lowestDay["revenue"])) { $lowestDay = @{ date = $dStr; revenue = $rev; orders = $ord } }
+    }
+
+    $dailyCashierOut = @()
+    foreach ($dcKey in ($dailyCashierMap.Keys | Sort-Object)) {
+        $dc = $dailyCashierMap[$dcKey]
+        $ord = [int]$dc["orders"]; $rev = [Math]::Round([double]$dc["revenue"], 2)
+        $dailyCashierOut += @{
+            date = $dc["date"]; cashier = $dc["cashier"]; orders = $ord; revenue = $rev
+            avgOrderValue = if ($ord -gt 0) { [Math]::Round($rev / $ord, 2) } else { 0.0 }
+        }
+        $cn = $dc["cashier"]
+        if (-not $cashierAggMap.ContainsKey($cn)) {
+            $cashierAggMap[$cn] = @{
+                cashier = $cn; orders = 0; revenue = 0.0; activeDays = 0;
+                highestDayDate = $null; highestDayRevenue = 0.0; lowestDayDate = $null; lowestDayRevenue = $null
+            }
+        }
+        $ca = $cashierAggMap[$cn]
+        $ca["orders"] = [int]$ca["orders"] + $ord; $ca["revenue"] = [double]$ca["revenue"] + $rev; $ca["activeDays"] = [int]$ca["activeDays"] + 1
+        if ($rev -gt [double]$ca["highestDayRevenue"]) { $ca["highestDayRevenue"] = $rev; $ca["highestDayDate"] = $dc["date"] }
+        if ($rev -gt 0 -and ($null -eq $ca["lowestDayRevenue"] -or $rev -lt [double]$ca["lowestDayRevenue"])) {
+            $ca["lowestDayRevenue"] = $rev; $ca["lowestDayDate"] = $dc["date"]
+        }
+    }
+
+    $cashierSummaryOut = @()
+    foreach ($cn in $cashierAggMap.Keys) {
+        $ca = $cashierAggMap[$cn]; $rev = [Math]::Round([double]$ca["revenue"], 2); $ord = [int]$ca["orders"]; $ad = [Math]::Max(1, [int]$ca["activeDays"])
+        $cashierSummaryOut += @{
+            cashier = $cn; orders = $ord; revenue = $rev
+            sharePercent = if ($totalRev -gt 0) { [Math]::Round(($rev / $totalRev) * 100, 1) } else { 0.0 }
+            avgOrderValue = if ($ord -gt 0) { [Math]::Round($rev / $ord, 2) } else { 0.0 }
+            activeDays = $ad; dailyAvg = [Math]::Round($rev / $ad, 2)
+            highestDayDate = $ca["highestDayDate"]; highestDayRevenue = [Math]::Round([double]$ca["highestDayRevenue"], 2)
+            lowestDayDate = $ca["lowestDayDate"]; lowestDayRevenue = if ($null -ne $ca["lowestDayRevenue"]) { [Math]::Round([double]$ca["lowestDayRevenue"], 2) } else { 0.0 }
+        }
+    }
+    $cashierSummaryOut = @($cashierSummaryOut | Sort-Object { $_["revenue"] } -Descending | ForEach-Object { $_.psobject.BaseObject })
+
+    $cashTotal = 0.0; $nonCashTotal = 0.0; $payOut = @()
+    foreach ($pmKey in $paymentAggMap.Keys) {
+        $pm = $paymentAggMap[$pmKey]; $tot = [Math]::Round([double]$pm["total"], 2)
+        if ($pm["isCash"]) { $cashTotal += $tot } else { $nonCashTotal += $tot }
+        $payOut += @{
+            method = $pm["method"]; isCash = [bool]$pm["isCash"]; count = [int]$pm["count"]; total = $tot
+            sharePercent = if ($totalRev -gt 0) { [Math]::Round(($tot / $totalRev) * 100, 1) } else { 0.0 }
+        }
+    }
+    $payOut = @($payOut | Sort-Object { $_["total"] } -Descending | ForEach-Object { $_.psobject.BaseObject })
+
+    $productsOut = @($productsList.ToArray())
+    $dailyItemsArr = @($dailyItemsOut.ToArray())
+    $priceChangesArr = @($priceChangesOut.ToArray())
+    $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $activeSalesDays = [Math]::Max(1, $dailyBranchOut.Count)
+
+    $snapshot = @{
+        version = 1; updatedAt = $nowMs; syncedAt = $nowMs; syncedAtIso = [DateTimeOffset]::UtcNow.ToString("o")
+        sourceSystem = "estock"; branchName = $branchName; periodDays = $periodDays; lookbackReceiptDays = $lookbackReceiptDays
+        startDate = $startStr; endDate = $endStr
+        branch = @{ name = $branchName; configName = [string]$cfg["database"] }
+        currencySymbol = $currSym; productsCount = $productsOut.Count; dailySalesCount = $dailyItemsArr.Count
+        products = $productsOut; dailyItemSales = $dailyItemsArr; dailyBranchTotals = $dailyBranchOut
+        cashierSales = $cashierSummaryOut; dailyCashierSales = $dailyCashierOut; paymentMethodTotals = $payOut
+        salesSummary = @{
+            totalOrders = $totalOrders; totalRevenue = [Math]::Round($totalRev, 2)
+            cashTotal = [Math]::Round($cashTotal, 2); nonCashTotal = [Math]::Round($nonCashTotal, 2)
+            cashSharePercent = if (($cashTotal + $nonCashTotal) -gt 0) { [Math]::Round(($cashTotal / ($cashTotal + $nonCashTotal)) * 100, 1) } else { 0.0 }
+            avgOrderValue = if ($totalOrders -gt 0) { [Math]::Round($totalRev / $totalOrders, 2) } else { 0.0 }
+            activeSalesDays = $dailyBranchOut.Count; dailyAvgRevenue = [Math]::Round($totalRev / $activeSalesDays, 2)
+            highestDay = $highestDay; lowestDay = $lowestDay
+            minOrderValue = if ($null -ne $minOrderVal) { [Math]::Round([double]$minOrderVal, 2) } else { $null }
+            maxOrderValue = if ($null -ne $maxOrderVal) { [Math]::Round([double]$maxOrderVal, 2) } else { $null }
+            cashierCount = $cashierSummaryOut.Count
+        }
+        priceChanges = $priceChangesArr
+    }
+    [void](Persist-SnapshotFiles $snapshot)
+    return $snapshot
+}
+
+function Get-ModernSoftItemCard([System.Collections.IDictionary]$cfg, [string]$connStr, [int64]$productId, [string]$productName, [string]$barcode, [int]$daysBack = 180) {
+    $findParams = @{}
+    if ($productId -gt 0) {
+        $whereClause = "p.product_id = @pid"; $findParams["@pid"] = $productId
+    } elseif ($barcode) {
+        $whereClause = "(p.product_int_code = @bar OR p.product_code = @bar)"; $findParams["@bar"] = $barcode
+    } elseif ($productName) {
+        $whereClause = "p.product_name_ar LIKE @pname"; $findParams["@pname"] = "%$productName%"
+    } else {
+        throw "Provide productId, barcode, or productName."
+    }
+
+    $itSql = @"
+SELECT TOP 1
+    CAST(p.product_id AS BIGINT) AS pid,
+    ISNULL(NULLIF(LTRIM(RTRIM(p.product_name_ar)),''), LTRIM(RTRIM(p.product_name_en))) AS pname,
+    LTRIM(RTRIM(ISNULL(p.product_code,''))) AS pcode,
+    COALESCE(NULLIF(LTRIM(RTRIM(p.product_int_code)),''), LTRIM(RTRIM(ISNULL(p.product_code,'')))) AS pbarcode,
+    ISNULL(NULLIF(LTRIM(RTRIM(g.group_name_ar)),''), N'عام') AS pcat,
+    ISNULL(CAST(p.sell_price AS FLOAT), 0) AS psale,
+    ISNULL(CAST(p.buy_price AS FLOAT), 0) AS pcost,
+    p.insert_date AS pcreated,
+    (SELECT SUM(ISNULL(CAST(amount AS FLOAT), 0)) FROM Product_Amount WITH (NOLOCK) WHERE product_id = p.product_id) AS pstock
+FROM Products p WITH (NOLOCK)
+LEFT JOIN Product_groups g WITH (NOLOCK) ON p.group_id = g.group_id
+WHERE $whereClause
+"@
+    $itDt = Invoke-SqlQuery $connStr $itSql $findParams 20
+    if ($itDt.Rows.Count -eq 0) { throw "Item not found in E-Stock database." }
+    $ir = $itDt.Rows[0]
+    $pidNum = [int64](Convert-DbNum $ir["pid"])
+    $curStock = [Math]::Round((Convert-DbNum $ir["pstock"]), 3)
+
+    $anchorDt = [DateTime]::Today
+    try {
+        $maxDt = Invoke-SqlQuery $connStr "SELECT MAX(insert_date) AS md FROM Product_amount_Change WITH (NOLOCK) WHERE product_id = @pid" @{ "@pid" = $pidNum } 10
+        if ($maxDt.Rows.Count -gt 0 -and -not ($maxDt.Rows[0]["md"] -is [DBNull])) {
+            $dTmp = ([DateTime]$maxDt.Rows[0]["md"]).Date
+            if ($dTmp -lt $anchorDt) { $anchorDt = [DateTime]::Today }
+            # Keep cutoff relative to database latest date if backup is older
+            $latestDb = Invoke-SqlQuery $connStr "SELECT MAX(insert_date) AS md FROM Sales_header WITH (NOLOCK)" $null 10
+            if ($latestDb.Rows.Count -gt 0 -and -not ($latestDb.Rows[0]["md"] -is [DBNull])) {
+                $anchorDt = ([DateTime]$latestDb.Rows[0]["md"]).Date
+            }
+        }
+    } catch {}
+
+    $cutoffDt = if ($daysBack -gt 0) { $anchorDt.AddDays(-$daysBack) } else { [DateTime]::new(2000, 1, 1) }
+    $movSql = @"
+SELECT
+    CAST(pac.id AS BIGINT) AS mid,
+    CONVERT(VARCHAR(19), pac.insert_date, 120) AS dtStr,
+    ISNULL(CAST(pac.old_amount AS FLOAT), 0) AS old_amt,
+    ISNULL(CAST(pac.new_amount AS FLOAT), 0) AS new_amt,
+    ISNULL(pac.form_type, 0) AS ftype,
+    LTRIM(RTRIM(ISNULL(f.f_name, N''))) AS fname,
+    LTRIM(RTRIM(ISNULL(pac.form_notice, ''))) AS fnotice,
+    LTRIM(RTRIM(ISNULL(s.store_name_ar, N''))) AS sname
+FROM Product_amount_Change pac WITH (NOLOCK)
+LEFT JOIN Flag f WITH (NOLOCK) ON pac.form_type = f.f_id
+LEFT JOIN Stores s WITH (NOLOCK) ON pac.store_id = s.store_id
+WHERE pac.product_id = @pid AND pac.insert_date >= @cutoff
+ORDER BY pac.insert_date ASC, pac.id ASC
+"@
+    $movDt = Invoke-SqlQuery $connStr $movSql @{ "@pid" = $pidNum; "@cutoff" = $cutoffDt } 30
+
+    $entriesAsc = New-Object 'System.Collections.Generic.List[hashtable]'
+    $totalIn = 0.0; $totalOut = 0.0; $tPurchIn = 0.0; $tTrIn = 0.0; $tCustRet = 0.0
+    $tSaleOut = 0.0; $tTrOut = 0.0; $tSuppRet = 0.0
+    $firstRec = $null; $lastRec = $null; $recCnt = 0
+    $dailyMap = @{}
+
+    foreach ($r in $movDt.Rows) {
+        $dtFull = Convert-DbStr $r["dtStr"]
+        if (-not $dtFull -or $dtFull.Length -lt 10) { continue }
+        $dOnly = $dtFull.Substring(0, 10)
+        $oldA = Convert-DbNum $r["old_amt"]
+        $newA = Convert-DbNum $r["new_amt"]
+        $delta = [Math]::Round(($newA - $oldA), 3)
+        if ($delta -eq 0) { continue }
+        $ft = [int](Convert-DbNum $r["ftype"])
+        $fNotice = Convert-DbStr $r["fnotice"]
+        $fName = Convert-DbStr $r["fname"]
+        $sName = Convert-DbStr $r["sname"]
+
+        $qi = if ($delta -gt 0) { $delta } else { 0.0 }
+        $qo = if ($delta -lt 0) { [Math]::Abs($delta) } else { 0.0 }
+
+        $kind = "adjustment"
+        $kindLabel = if ($fName) { $fName } else { "تعديل مخزني" }
+        $counterparty = if ($sName) { $sName } else { "الصيدلية" }
+
+        if ($ft -eq 6) {
+            $kind = "purchase_in"; $kindLabel = "توريد / فاتورة شراء"; $tPurchIn += $qi; $recCnt++
+            if (-not $firstRec -or $dOnly -lt $firstRec) { $firstRec = $dOnly }
+            if (-not $lastRec -or $dOnly -gt $lastRec) { $lastRec = $dOnly }
+        } elseif ($ft -eq 8 -or $ft -eq 9) {
+            $kind = "supplier_return"; $kindLabel = if ($fName) { $fName } else { "مرتجع شراء لمورد" }; $tSuppRet += $qo
+        } elseif ($ft -eq 11) {
+            $kind = "sale_out"; $kindLabel = "فاتورة مبيعات POS"; $counterparty = "عملاء الصيدلية"; $tSaleOut += $qo
+        } elseif ($ft -eq 12) {
+            $kind = "customer_return"; $kindLabel = "مرتجع بيع من عميل"; $counterparty = "عملاء الصيدلية"; $tCustRet += $qi
+        } elseif ($ft -eq 25) {
+            if ($delta -gt 0) { $kind = "transfer_in"; $kindLabel = "تحويل وارد للمخزن"; $tTrIn += $qi }
+            else { $kind = "transfer_out"; $kindLabel = "تحويل صادر لمخزن آخر"; $tTrOut += $qo }
+        } else {
+            $kind = "inventory_adj"; $kindLabel = if ($fName) { $fName } else { "تسوية كميات" }
+        }
+
+        $totalIn += $qi; $totalOut += $qo
+        if (-not $dailyMap.ContainsKey($dOnly)) {
+            $dailyMap[$dOnly] = @{ date = $dOnly; qtyIn = 0.0; qtyOut = 0.0; purchaseIn = 0.0; transferIn = 0.0; salesOut = 0.0; transferOut = 0.0; otherOut = 0.0 }
+        }
+        $dp = $dailyMap[$dOnly]
+        $dp["qtyIn"] += $qi; $dp["qtyOut"] += $qo
+        if ($kind -eq "purchase_in") { $dp["purchaseIn"] += $qi }
+        elseif ($kind -eq "transfer_in") { $dp["transferIn"] += $qi }
+        elseif ($kind -eq "sale_out") { $dp["salesOut"] += $qo }
+        elseif ($kind -eq "transfer_out") { $dp["transferOut"] += $qo }
+        elseif ($qo -gt 0) { $dp["otherOut"] += $qo }
+
+        [void]$entriesAsc.Add(@{
+            id = "ms-$(Convert-DbStr $r['mid'])"
+            date = $dOnly; dateTime = $dtFull; kind = $kind; kindLabel = $kindLabel
+            reference = if ($fNotice) { $fNotice } else { "#$(Convert-DbStr $r['mid'])" }
+            counterparty = $counterparty
+            qtyIn = [Math]::Round($qi, 3); qtyOut = [Math]::Round($qo, 3); balanceAfter = [Math]::Round($newA, 3)
+        })
+    }
+
+    $entriesDesc = @($entriesAsc.ToArray() | Sort-Object { $_["dateTime"] } -Descending | ForEach-Object { $_.psobject.BaseObject })
+    $activeOutDays = 0; $maxDayOut = 0.0; $maxDayDate = $null; $maxSales = 0.0; $maxSalesDate = $null
+    $dailySeriesOut = @()
+    foreach ($d in ($dailyMap.Keys | Sort-Object)) {
+        $dStr = [string]$d
+        $dp = $dailyMap[$dStr]
+        if ($dp["qtyOut"] -gt 0) { $activeOutDays++ }
+        if ($dp["qtyOut"] -gt $maxDayOut) { $maxDayOut = $dp["qtyOut"]; $maxDayDate = $dStr }
+        if ($dp["salesOut"] -gt $maxSales) { $maxSales = $dp["salesOut"]; $maxSalesDate = $dStr }
+        $dailySeriesOut += $dp
+    }
+
+    $bn = if ($cfg["branchName"]) { [string]$cfg["branchName"] } else { "فرع E-Stock" }
+    return @{
+        productId = $pidNum
+        productName = Convert-DbStr $ir["pname"]
+        code = Convert-DbStr $ir["pcode"]
+        barcode = Convert-DbStr $ir["pbarcode"]
+        category = Convert-DbStr $ir["pcat"]
+        branchName = $bn
+        currentStock = $curStock
+        salePrice = [Math]::Round((Convert-DbNum $ir["psale"]), 2)
+        costPrice = [Math]::Round((Convert-DbNum $ir["pcost"]), 2)
+        createdDate = Convert-DbDateStr $ir["pcreated"]
+        daysBack = $daysBack
+        totalIn = [Math]::Round($totalIn, 3); totalOut = [Math]::Round($totalOut, 3)
+        totalPurchaseIn = [Math]::Round($tPurchIn, 3); totalTransferIn = [Math]::Round($tTrIn, 3)
+        totalCustomerReturn = [Math]::Round($tCustRet, 3); totalSalesOut = [Math]::Round($tSaleOut, 3)
+        totalTransferOut = [Math]::Round($tTrOut, 3); totalSupplierReturn = [Math]::Round($tSuppRet, 3)
+        firstReceiptDate = $firstRec; lastReceiptDate = $lastRec; receiptCount = $recCnt
+        activeOutDays = $activeOutDays
+        maxSingleDayOut = [Math]::Round($maxDayOut, 3); maxSingleDayDate = $maxDayDate
+        maxSingleDaySales = [Math]::Round($maxSales, 3); maxSingleDaySalesDate = $maxSalesDate
+        entries = $entriesDesc; dailySeries = $dailySeriesOut; source = "estock_live"
+    }
+}
+
+function Invoke-RestoreBackup([System.Collections.IDictionary]$payload) {
+    $srv = if ($payload["server"]) { [string]$payload["server"] } else { ".\SQLEXPRESS" }
+    $bakPath = if ($payload["bakPath"]) { [string]$payload["bakPath"] } else { "" }
+    $bakPath = $bakPath.Trim().Trim('"')
+    if ([string]::IsNullOrWhiteSpace($bakPath) -or -not (Test-Path -LiteralPath $bakPath) -or -not $bakPath.ToLowerInvariant().EndsWith(".bak")) {
+        throw "Backup file not found or invalid (.bak required): $bakPath"
+    }
+    $targetDb = if ($payload["targetDatabase"]) { [string]$payload["targetDatabase"] } else { "EStock_Analysis" }
+    $targetDb = $targetDb.Trim()
+    if ($targetDb -notmatch '^[A-Za-z0-9_\- ]{1,64}$') {
+        throw "Invalid target database name."
+    }
+
+    $rwBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+    $rwBuilder["Data Source"] = $srv
+    $rwBuilder["Initial Catalog"] = "master"
+    $authMode = if ($payload["authMode"]) { [string]$payload["authMode"] } else { "windows" }
+    if ($authMode -eq "sql" -and $payload["username"]) {
+        $rwBuilder["Integrated Security"] = $false
+        $rwBuilder["User ID"] = [string]$payload["username"]
+        $rwBuilder["Password"] = if ($payload["password"]) { [string]$payload["password"] } else { "" }
+    } else {
+        $rwBuilder["Integrated Security"] = $true
+    }
+    $rwBuilder["Connect Timeout"] = 15
+    $rwBuilder["TrustServerCertificate"] = $true
+    $rwBuilder["Encrypt"] = $false
+    $masterRwConn = $rwBuilder.ConnectionString
+
+    $pathDt = Invoke-SqlQuery $masterRwConn "SELECT CAST(SERVERPROPERTY('InstanceDefaultDataPath') AS NVARCHAR(400)) AS dp, CAST(SERVERPROPERTY('InstanceDefaultLogPath') AS NVARCHAR(400)) AS lp" $null 15
+    $dataDirSql = Convert-DbStr $pathDt.Rows[0]["dp"]
+    $logDirSql = Convert-DbStr $pathDt.Rows[0]["lp"]
+    if (-not $dataDirSql) { $dataDirSql = [System.IO.Path]::GetDirectoryName($bakPath) }
+    if (-not $logDirSql) { $logDirSql = $dataDirSql }
+
+    $flDt = Invoke-SqlQuery $masterRwConn "RESTORE FILELISTONLY FROM DISK = @bakPath" @{ "@bakPath" = $bakPath } 60
+    if ($flDt.Rows.Count -lt 2) { throw "RESTORE FILELISTONLY returned unexpected file count." }
+    $dataLogical = $null; $logLogical = $null
+    foreach ($fr in $flDt.Rows) {
+        $tp = Convert-DbStr $fr["Type"]
+        if ($tp -eq "D" -and -not $dataLogical) { $dataLogical = Convert-DbStr $fr["LogicalName"] }
+        elseif ($tp -eq "L" -and -not $logLogical) { $logLogical = Convert-DbStr $fr["LogicalName"] }
+    }
+    if (-not $dataLogical -or -not $logLogical) { throw "Could not determine logical Data/Log file names from backup." }
+
+    $mdfTarget = Join-Path $dataDirSql "$targetDb.mdf"
+    $ldfTarget = Join-Path $logDirSql "$($targetDb)_log.ldf"
+    $safeDb = Escape-SqlCol $targetDb
+
+    $cn = New-Object System.Data.SqlClient.SqlConnection($masterRwConn)
+    try { [System.Data.SqlClient.SqlConnection]::ClearAllPools() } catch {}
+    $cn.Open()
+    try {
+        $cmd = $cn.CreateCommand()
+        $cmd.CommandTimeout = 300
+        $cmd.CommandText = @"
+IF DB_ID(@dbName) IS NOT NULL
+BEGIN
+    ALTER DATABASE $safeDb SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+END
+RESTORE DATABASE $safeDb
+FROM DISK = @bakPath
+WITH REPLACE,
+     MOVE @dataLogical TO @mdfTarget,
+     MOVE @logLogical TO @ldfTarget;
+"@
+        [void]$cmd.Parameters.AddWithValue("@dbName", $targetDb)
+        [void]$cmd.Parameters.AddWithValue("@bakPath", $bakPath)
+        [void]$cmd.Parameters.AddWithValue("@dataLogical", $dataLogical)
+        [void]$cmd.Parameters.AddWithValue("@logLogical", $logLogical)
+        [void]$cmd.Parameters.AddWithValue("@mdfTarget", $mdfTarget)
+        [void]$cmd.Parameters.AddWithValue("@ldfTarget", $ldfTarget)
+        [void]$cmd.ExecuteNonQuery()
+    } finally {
+        try { $cn.Close(); $cn.Dispose() } catch {}
+    }
+
+    $disc = Invoke-DiscoverDatabase @{
+        server = $srv; authMode = $authMode; username = [string]$payload["username"]
+        password = [string]$payload["password"]; database = $targetDb
+    }
+    if (-not $disc.ok) { throw $disc.error }
+
+    $branchNm = if ($disc.detectedBranchName) { $disc.detectedBranchName } else { "فرع E-Stock" }
+    $curr = if ($disc.detectedCurrency) { $disc.detectedCurrency } else { "ج.م" }
+    $pDays = if ($payload["periodDays"]) { [int]$payload["periodDays"] } else { 90 }
+
+    $cfgToSave = @{
+        server = $srv; authMode = $authMode; username = [string]$payload["username"]; password = [string]$payload["password"]
+        database = $targetDb; branchName = $branchNm; periodDays = $pDays; autoSyncMinutes = 0; currencySymbol = $curr
+    }
+    $script:bridgeConfig = $cfgToSave
+    $script:schemaMap = $disc.suggestedMap
+    [System.IO.File]::WriteAllText($configFile, (ConvertTo-DeepJson $cfgToSave), $utf8NoBom)
+    [System.IO.File]::WriteAllText($schemaMapFile, (ConvertTo-DeepJson $script:schemaMap), $utf8NoBom)
+
+    $snap = $null
+    if ($null -eq $payload["autoSync"] -or [bool]$payload["autoSync"]) {
+        $snap = Invoke-EStockSync $pDays
+    }
+
+    return @{
+        ok = $true
+        server = $srv
+        database = $targetDb
+        branchName = $branchNm
+        currencySymbol = $curr
+        discovered = $disc
+        productsCount = if ($snap) { $snap.productsCount } else { 0 }
+        dailySalesCount = if ($snap) { $snap.dailySalesCount } else { 0 }
+        priceChangesCount = if ($snap -and $snap.priceChanges) { @($snap.priceChanges).Count } else { 0 }
+        snapshot = $snap
+    }
+}
+
 function Invoke-EStockSync([int]$overridePeriodDays = 0) {
     if (-not $script:bridgeConfig -or -not $script:bridgeConfig["database"]) {
         throw "E-Stock database is not configured yet. Open Setup Guide and save SQL connection."
     }
+    $cfg = $script:bridgeConfig
+    $periodDays = if ($overridePeriodDays -gt 0) { $overridePeriodDays } elseif ($cfg["periodDays"]) { [int]$cfg["periodDays"] } else { 90 }
+    if ($periodDays -lt 7) { $periodDays = 7 }
+    $connStr = Build-ReadOnlyConnString $cfg
+
+    if (Test-IsModernSoftEStock $connStr) {
+        return (Invoke-ModernSoftSync $cfg $connStr $periodDays)
+    }
+
     if (-not $script:schemaMap -or -not $script:schemaMap["items"]) {
         throw "E-Stock table mapping is missing. Run Auto-Discover first."
     }
-
-    $cfg = $script:bridgeConfig
     $map = $script:schemaMap
-    $periodDays = if ($overridePeriodDays -gt 0) { $overridePeriodDays } elseif ($cfg["periodDays"]) { [int]$cfg["periodDays"] } else { 90 }
-    if ($periodDays -lt 7) { $periodDays = 7 }
     $lookbackReceiptDays = [Math]::Max(730, $periodDays)
 
     $endDt = [DateTime]::Today
@@ -747,8 +1562,6 @@ function Invoke-EStockSync([int]$overridePeriodDays = 0) {
     $receiptStartDt = $endDt.AddDays(-$lookbackReceiptDays)
     $startStr = $startDt.ToString("yyyy-MM-dd")
     $endStr = $endDt.ToString("yyyy-MM-dd")
-
-    $connStr = Build-ReadOnlyConnString $cfg
 
     # 1. Load Items
     $im = $map["items"]; $itTbl = Escape-SqlTable ([string]$im["table"]); $ic = $im["columns"]
@@ -1159,18 +1972,19 @@ ORDER BY TRY_CAST(h.$phDate AS DATETIME) ASC
             }
         }
     }
-    $sortedPriceChanges = @($priceChangesList | Sort-Object { $_["changeDate"] } -Descending | Select-Object -First 500)
+    $sortedPriceChanges = @($priceChangesList | Sort-Object { $_["changeDate"] } -Descending | Select-Object -First 500 | ForEach-Object { $_.psobject.BaseObject })
 
     # 6. Finalize Summaries (Daily Branch, Cashiers, Payments)
     $dailyBranchOut = @()
     $totalRev = 0.0; $totalOrders = 0; $highestDay = $null; $lowestDay = $null
     foreach ($dKey in ($dailyBranchMap.Keys | Sort-Object)) {
-        $db = $dailyBranchMap[$dKey]
+        $dStr = [string]$dKey
+        $db = $dailyBranchMap[$dStr]
         $ord = [int]$db["orders"]
         $rev = [Math]::Round([double]$db["revenue"], 2)
         $avgO = if ($ord -gt 0) { [Math]::Round($rev / $ord, 2) } else { 0.0 }
         $rowOut = @{
-            date = $dKey
+            date = $dStr
             orders = $ord
             revenue = $rev
             avgOrderValue = $avgO
@@ -1180,10 +1994,10 @@ ORDER BY TRY_CAST(h.$phDate AS DATETIME) ASC
         $dailyBranchOut += $rowOut
         $totalRev += $rev; $totalOrders += $ord
         if ($null -eq $highestDay -or $rev -gt $highestDay["revenue"]) {
-            $highestDay = @{ date = $dKey; revenue = $rev; orders = $ord }
+            $highestDay = @{ date = $dStr; revenue = $rev; orders = $ord }
         }
         if ($rev -gt 0 -and ($null -eq $lowestDay -or $rev -lt $lowestDay["revenue"])) {
-            $lowestDay = @{ date = $dKey; revenue = $rev; orders = $ord }
+            $lowestDay = @{ date = $dStr; revenue = $rev; orders = $ord }
         }
     }
 
@@ -1304,12 +2118,20 @@ ORDER BY TRY_CAST(h.$phDate AS DATETIME) ASC
 }
 
 function Get-EStockItemCard([int64]$productId, [string]$productName, [string]$barcode, [int]$daysBack = 180) {
-    if (-not $script:bridgeConfig -or -not $script:schemaMap -or -not $script:schemaMap["items"]) {
+    if (-not $script:bridgeConfig -or -not $script:bridgeConfig["database"]) {
         throw "E-Stock SQL Bridge is not configured yet."
     }
     $cfg = $script:bridgeConfig
-    $map = $script:schemaMap
     $connStr = Build-ReadOnlyConnString $cfg
+
+    if (Test-IsModernSoftEStock $connStr) {
+        return (Get-ModernSoftItemCard $cfg $connStr $productId $productName $barcode $daysBack)
+    }
+
+    if (-not $script:schemaMap -or -not $script:schemaMap["items"]) {
+        throw "E-Stock SQL Bridge is not configured yet."
+    }
+    $map = $script:schemaMap
 
     $im = $map["items"]; $itTbl = Escape-SqlTable ([string]$im["table"]); $ic = $im["columns"]
     $cId = Escape-SqlCol $ic["id"]; $cName = Escape-SqlCol $ic["name"]
@@ -1553,10 +2375,11 @@ WHERE $tmItem = @pid AND TRY_CAST($tmDate AS DATETIME) >= @cutoff
     $activeOutDays = 0; $maxDayOut = 0.0; $maxDayDate = $null; $maxSales = 0.0; $maxSalesDate = $null
     $dailySeriesOut = @()
     foreach ($d in ($dailyMap.Keys | Sort-Object)) {
-        $dp = $dailyMap[$d]
+        $dStr = [string]$d
+        $dp = $dailyMap[$dStr]
         if ($dp["qtyOut"] -gt 0) { $activeOutDays++ }
-        if ($dp["qtyOut"] -gt $maxDayOut) { $maxDayOut = $dp["qtyOut"]; $maxDayDate = $d }
-        if ($dp["salesOut"] -gt $maxSales) { $maxSales = $dp["salesOut"]; $maxSalesDate = $d }
+        if ($dp["qtyOut"] -gt $maxDayOut) { $maxDayOut = $dp["qtyOut"]; $maxDayDate = $dStr }
+        if ($dp["salesOut"] -gt $maxSales) { $maxSales = $dp["salesOut"]; $maxSalesDate = $dStr }
         $dailySeriesOut += $dp
     }
 
@@ -1647,6 +2470,20 @@ $miSync.add_Click({
         $trayIcon.ShowBalloonTip(4000, "E-Stock Sync Error", $_.Exception.Message, [System.Windows.Forms.ToolTipIcon]::Error)
     }
 })
+$miRestore = New-Object System.Windows.Forms.ToolStripMenuItem("Restore .bak Backup File...")
+$miRestore.add_Click({
+    try {
+        $ofd = New-Object System.Windows.Forms.OpenFileDialog
+        $ofd.Filter = "SQL Backup (*.bak)|*.bak"
+        $ofd.Title = "Select E-Stock .bak Backup File"
+        if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $resBak = Invoke-RestoreBackup @{ bakPath = $ofd.FileName; server = ".\SQLEXPRESS"; targetDatabase = "EStock_Analysis"; autoSync = $true }
+            $trayIcon.ShowBalloonTip(4500, "Backup Restored & Synced", "DB: $($resBak.database) | SKUs: $($resBak.productsCount)", [System.Windows.Forms.ToolTipIcon]::Info)
+        }
+    } catch {
+        $trayIcon.ShowBalloonTip(4500, "Restore Error", $_.Exception.Message, [System.Windows.Forms.ToolTipIcon]::Error)
+    }
+})
 $miGuide = New-Object System.Windows.Forms.ToolStripMenuItem("Open DataSolu Setup Guide")
 $miGuide.add_Click({ try { Start-Process "https://data.ahesolu.com/?mode=guide" } catch {} })
 $miData = New-Object System.Windows.Forms.ToolStripMenuItem("Open Data Folder")
@@ -1662,7 +2499,7 @@ $miExit.add_Click({
     $script:keepRunning = $false
     try { $listener.Stop() } catch {}
 })
-[void]$menu.Items.AddRange(@($miStatus, $miSync, $miGuide, $miData, $miAutoStart, (New-Object System.Windows.Forms.ToolStripSeparator), $miExit))
+[void]$menu.Items.AddRange(@($miStatus, $miSync, $miRestore, $miGuide, $miData, $miAutoStart, (New-Object System.Windows.Forms.ToolStripSeparator), $miExit))
 $trayIcon.ContextMenuStrip = $menu
 
 function Handle-Request($ctx) {
@@ -1776,6 +2613,14 @@ function Handle-Request($ctx) {
             }
             $script:nextAutoSyncUtc = [DateTime]::UtcNow.AddMinutes([Math]::Max(1, [int]$cfgToSave["autoSyncMinutes"]))
             Send-ObjJson $res @{ ok = $true } 200
+            return
+        }
+
+        if ($path -eq "/api/estock/restore-backup" -and $method -eq "POST") {
+            $body = Read-BodyText $req
+            $p = if ($body) { ConvertFrom-DeepJson $body } else { @{} }
+            $resObj = Invoke-RestoreBackup $p
+            Send-ObjJson $res $resObj 200
             return
         }
 

@@ -18,6 +18,7 @@ import {
   ChevronDown,
   ChevronUp,
   FileJson,
+  HardDrive,
 } from 'lucide-react';
 import { useI18n } from '../locales/i18nContext';
 import {
@@ -34,6 +35,7 @@ import {
   EXPECTED_SERVER_VERSION,
   fetchEStockStatus,
   getEStockSchemaExportUrl,
+  restoreEStockBackup,
   saveEStockConfig,
   triggerEStockSync,
 } from '../utils/localServerBridge';
@@ -120,12 +122,16 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
   const [esHasSavedPassword, setEsHasSavedPassword] = useState<boolean>(false);
   const [esDatabase, setEsDatabase] = useState<string>('');
   const [esBranchName, setEsBranchName] = useState<string>('فرع E-Stock');
+  const [esCurrency, setEsCurrency] = useState<string>('ج.م');
   const [esAutoSyncMins, setEsAutoSyncMins] = useState<number>(15);
   const [esSchemaMap, setEsSchemaMap] = useState<EStockSchemaMap>({});
   const [discoverResult, setDiscoverResult] = useState<EStockDiscoverResult | null>(null);
   const [discovering, setDiscovering] = useState<boolean>(false);
   const [savingCfg, setSavingCfg] = useState<boolean>(false);
   const [syncingEs, setSyncingEs] = useState<boolean>(false);
+  const [bakPath, setBakPath] = useState<string>('D:\\e-Stock_Backup.bak');
+  const [targetDbName, setTargetDbName] = useState<string>('EStock_Analysis');
+  const [restoringBak, setRestoringBak] = useState<boolean>(false);
   const [showAdvancedMapping, setShowAdvancedMapping] = useState<boolean>(false);
   const [esMsg, setEsMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -140,6 +146,7 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
       setEsHasSavedPassword(Boolean(st.config?.hasPassword));
       if (st.config?.database) setEsDatabase(st.config.database);
       if (st.config?.branchName) setEsBranchName(st.config.branchName);
+      if (st.config?.currencySymbol) setEsCurrency(st.config.currencySymbol);
       if (st.config?.autoSyncMinutes !== undefined) setEsAutoSyncMins(st.config.autoSyncMinutes);
       if (st.config?.schemaMap) setEsSchemaMap(st.config.schemaMap);
     }
@@ -165,10 +172,16 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
       if (res.ok) {
         if (res.selectedDatabase) setEsDatabase(res.selectedDatabase);
         if (res.suggestedMap) setEsSchemaMap(res.suggestedMap);
+        if (res.detectedBranchName && (!esBranchName || esBranchName === 'فرع E-Stock')) {
+          setEsBranchName(res.detectedBranchName);
+        }
+        if (res.detectedCurrency) {
+          setEsCurrency(res.detectedCurrency);
+        }
         setEsMsg({
           type: 'ok',
           text: isAr
-            ? `تم الاتصال بنجاح واكتشاف قاعدة (${res.selectedDatabase}) — ${res.tables.length} جدول.`
+            ? `تم الاتصال بنجاح واكتشاف قاعدة (${res.selectedDatabase})${res.isModernSoftEStock ? ' [Modern-Soft E-Stock]' : ''} — ${res.tables.length} جدول.`
             : `Connected! Selected DB (${res.selectedDatabase}) with ${res.tables.length} tables.`,
         });
       } else {
@@ -191,9 +204,54 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
     branchName: esBranchName.trim() || (isAr ? 'فرع E-Stock' : 'E-Stock Branch'),
     periodDays: syncPeriodDays,
     autoSyncMinutes: esAutoSyncMins,
-    currencySymbol: 'ر.س',
+    currencySymbol: esCurrency || 'ج.م',
     schemaMap: esSchemaMap,
   });
+
+  const handleRestoreBak = async () => {
+    if (!bakPath.trim()) {
+      setEsMsg({ type: 'err', text: isAr ? 'أدخل مسار ملف النسخة الاحتياطية .bak' : 'Enter .bak file path' });
+      return;
+    }
+    setRestoringBak(true);
+    setEsMsg(null);
+    try {
+      const effectivePass = esPassword || (esHasSavedPassword ? '__KEEP__' : '');
+      const res = await restoreEStockBackup({
+        bakPath: bakPath.trim(),
+        server: esServer.trim() || '.\\SQLEXPRESS',
+        authMode: esAuthMode,
+        username: esAuthMode === 'sql' ? esUsername.trim() : undefined,
+        password: esAuthMode === 'sql' ? effectivePass : undefined,
+        targetDatabase: targetDbName.trim() || 'EStock_Analysis',
+        periodDays: syncPeriodDays,
+        autoSync: true,
+      });
+      if (res.ok) {
+        if (res.database) setEsDatabase(res.database);
+        if (res.branchName) setEsBranchName(res.branchName);
+        if (res.currencySymbol) setEsCurrency(res.currencySymbol);
+        if (res.discovered) {
+          setDiscoverResult(res.discovered);
+          if (res.discovered.suggestedMap) setEsSchemaMap(res.discovered.suggestedMap);
+        }
+        if (res.snapshot && onSnapshotSynced) {
+          onSnapshotSynced(res.snapshot);
+        }
+        await loadEStockBridge();
+        setEsMsg({
+          type: 'ok',
+          text: isAr
+            ? `✅ تم استعادة النسخة في (${res.database}) ومزامنة (${res.branchName}): ${res.productsCount ?? 0} صنف، ${res.dailySalesCount ?? 0} سجل مبيعات، ${res.priceChangesCount ?? 0} تغيّر سعر.`
+            : `✅ Restored backup to (${res.database}) and synced ${res.productsCount ?? 0} SKUs, ${res.dailySalesCount ?? 0} sales, ${res.priceChangesCount ?? 0} price changes.`,
+        });
+      } else {
+        setEsMsg({ type: 'err', text: res.error || 'Backup restore failed' });
+      }
+    } finally {
+      setRestoringBak(false);
+    }
+  };
 
   const handleSaveEStock = async (): Promise<boolean> => {
     if (!esDatabase.trim()) {
@@ -498,7 +556,7 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
                 <Database className="w-5 h-5" />
               </span>
               <span className="px-2.5 py-0.5 rounded-full text-[11px] font-black bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300">
-                E-Stock SQL v1.0
+                E-Stock SQL v1.1
               </span>
             </div>
             <h3 className="text-base font-black text-slate-900 dark:text-white">
@@ -725,20 +783,88 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
 
               <div>
                 <label className="block text-[11px] font-extrabold text-slate-600 dark:text-slate-300 mb-1">
-                  {isAr ? 'المزامنة التلقائية:' : 'Auto-Sync Interval:'}
+                  {isAr ? 'العملة والمزامنة التلقائية:' : 'Currency & Auto-Sync:'}
                 </label>
-                <select
-                  value={esAutoSyncMins}
-                  onChange={(e) => setEsAutoSyncMins(Number(e.target.value))}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white"
-                >
-                  <option value={10}>{isAr ? 'كل 10 دقائق' : 'Every 10 mins'}</option>
-                  <option value={15}>{isAr ? 'كل 15 دقيقة (موصى به)' : 'Every 15 mins'}</option>
-                  <option value={30}>{isAr ? 'كل 30 دقيقة' : 'Every 30 mins'}</option>
-                  <option value={60}>{isAr ? 'كل ساعة' : 'Every hour'}</option>
-                  <option value={0}>{isAr ? 'يدوي فقط' : 'Manual only'}</option>
-                </select>
+                <div className="flex gap-1.5">
+                  <select
+                    value={esCurrency}
+                    onChange={(e) => setEsCurrency(e.target.value)}
+                    className="w-20 px-2 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-black text-slate-900 dark:text-white"
+                  >
+                    <option value="ج.م">ج.م</option>
+                    <option value="ر.س">ر.س</option>
+                  </select>
+                  <select
+                    value={esAutoSyncMins}
+                    onChange={(e) => setEsAutoSyncMins(Number(e.target.value))}
+                    className="flex-1 px-2.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white"
+                  >
+                    <option value={10}>{isAr ? 'كل 10 د' : '10m'}</option>
+                    <option value={15}>{isAr ? 'كل 15 د' : '15m'}</option>
+                    <option value={30}>{isAr ? 'كل 30 د' : '30m'}</option>
+                    <option value={60}>{isAr ? 'كل ساعة' : '1h'}</option>
+                    <option value={0}>{isAr ? 'يدوي فقط' : 'Manual'}</option>
+                  </select>
+                </div>
               </div>
+            </div>
+
+            {/* 1-Click .bak Backup Restore Sub-Panel */}
+            <div className="p-4 rounded-2xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 space-y-3">
+              <div className="flex items-center gap-2 text-xs font-black text-indigo-800 dark:text-indigo-200">
+                <HardDrive className="w-4 h-4" />
+                <span>
+                  {isAr
+                    ? 'استعادة نسخة E-Stock الاحتياطية (.bak) وتحليلها فوراً (بدون كلمة سر SQL)'
+                    : '1-Click E-Stock .bak Backup Restore & Instant Sync (No Production SQL Password Needed)'}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                    {isAr ? 'مسار ملف النسخة الاحتياطية (.bak):' : 'Backup File Path (.bak):'}
+                  </label>
+                  <input
+                    type="text"
+                    value={bakPath}
+                    onChange={(e) => setBakPath(e.target.value)}
+                    placeholder="D:\e-Stock_Backup.bak"
+                    dir="ltr"
+                    className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-800 border border-indigo-200 dark:border-indigo-700 text-xs font-bold text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div className="flex gap-2 items-end">
+                  <div className="flex-1">
+                    <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                      {isAr ? 'اسم القاعدة المحلية:' : 'Target DB:'}
+                    </label>
+                    <input
+                      type="text"
+                      value={targetDbName}
+                      onChange={(e) => setTargetDbName(e.target.value)}
+                      dir="ltr"
+                      className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-800 border border-indigo-200 dark:border-indigo-700 text-xs font-bold text-slate-900 dark:text-white"
+                    />
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={restoringBak}
+                onClick={handleRestoreBak}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-extrabold flex items-center gap-2 shadow-sm"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${restoringBak ? 'animate-spin' : ''}`} />
+                <span>
+                  {restoringBak
+                    ? isAr
+                      ? 'جاري استعادة النسخة الاحتياطية واستخراج البيانات...'
+                      : 'Restoring .bak & extracting branch data...'
+                    : isAr
+                    ? 'استعادة النسخة الاحتياطية ومزامنة DataSolu الآن'
+                    : 'Restore .bak Backup & Sync DataSolu Now'}
+                </span>
+              </button>
             </div>
 
             {esAuthMode === 'sql' && (
