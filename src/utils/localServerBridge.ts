@@ -14,7 +14,7 @@ import {
 import { analyzeColumns } from './excelParser';
 
 export const EXPECTED_SERVER_VERSION = '3.4.0';
-export const EXPECTED_EXTENSION_VERSION = '2.5.0';
+export const EXPECTED_EXTENSION_VERSION = '2.6.0';
 
 const LOCAL_SYNC_ENDPOINTS = ['http://127.0.0.1:8080', 'http://localhost:8080'];
 const LOCAL_PRINT_ENDPOINTS = ['http://127.0.0.1:9123', 'http://localhost:9123'];

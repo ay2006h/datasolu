@@ -1,5 +1,5 @@
-export const APP_VERSION = 'v3.3.1';
-export const APP_VERSION_NUMBER = '3.3.1';
+export const APP_VERSION = 'v3.3.2';
+export const APP_VERSION_NUMBER = '3.3.2';
 export const APP_LAST_UPDATED = '2026-12-10';
 
 export interface VersionChangelogItem {
@@ -12,6 +12,22 @@ export interface VersionChangelogItem {
 }
 
 export const VERSION_CHANGELOG: VersionChangelogItem[] = [
+  {
+    version: 'v3.3.2',
+    date: '2026-12-10',
+    titleAr: 'إضافة جوليب v2.6.0: عمل سلبي بدون أي اعتراض + قوائم مصغرة + 3 أشرطة مستقلة قابلة للطي والتثبيت',
+    titleEn: 'Juleb Extension v2.6.0: Zero Juleb Interception + Compact Menus + 3 Collapsible/Pinnable Mini-Bars',
+    highlightsAr: [
+      'إلغاء أي اعتراض لأزرار جوليب (مثل زر غلق الجلسة) أو سجل التنقل أو النوافذ والمزامنة الخلفية التلقائية.',
+      'تقليص حجم القوائم والنافذة المنبثقة والأشرطة العائمة.',
+      'تقسيم الشريط العائم إلى 3 أشرطة مستقلة (الملصقات والشيفت / المبيعات وحركة الأصناف والإكسيل / التحكم)، مع إمكانية طي وسحب وتثبيت كل شريط في مكانه بشكل مستقل.',
+    ],
+    highlightsEn: [
+      'Removed all Juleb click capture, History API hooks, and unprompted background POS/RPC triggers.',
+      'Tightened floating bar, modal, table, and popup dimensions for a compact layout.',
+      'Split the floating bar into 3 independent draggable, collapsible, and position-pinnable groups.',
+    ],
+  },
   {
     version: 'v3.3.1',
     date: '2026-12-10',
