@@ -30,6 +30,14 @@ export interface HostCallbacks {
     sections: StocktakeSection[];
     currencyCode: string;
   };
+  onClientLookup?: (
+    peerId: string,
+    msg: Extract<StocktakePeerClientMessage, { type: 'CLIENT_LOOKUP' }>
+  ) => Promise<Extract<StocktakePeerHostMessage, { type: 'LOOKUP_RESULT' }>>;
+  onClientCommitCount?: (
+    peerId: string,
+    msg: Extract<StocktakePeerClientMessage, { type: 'CLIENT_COMMIT_COUNT' }>
+  ) => Promise<Extract<StocktakePeerHostMessage, { type: 'SCAN_ACK' }>>;
   onClientScan: (
     peerId: string,
     msg: Extract<StocktakePeerClientMessage, { type: 'CLIENT_SCAN' }>
@@ -162,6 +170,41 @@ export class StocktakePeerHost {
           this.emitPhones();
         }
         this.broadcastSections();
+      } else if (msg.type === 'CLIENT_LOOKUP' && this.callbacks.onClientLookup) {
+        if (phone) {
+          const m = this.callbacks.getSessionMeta();
+          const sec = m.sections.find((s) => s.id === msg.sectionId);
+          phone.deviceName = msg.deviceName || phone.deviceName;
+          if (sec) {
+            phone.sectionId = sec.id;
+            phone.sectionName = sec.name;
+          }
+          this.emitPhones();
+        }
+        const lookupRes = await this.callbacks.onClientLookup(pid, msg);
+        try {
+          if (conn.open) conn.send(lookupRes);
+        } catch {
+          // ignore
+        }
+      } else if (msg.type === 'CLIENT_COMMIT_COUNT' && this.callbacks.onClientCommitCount) {
+        if (phone) {
+          const m = this.callbacks.getSessionMeta();
+          const sec = m.sections.find((s) => s.id === msg.sectionId);
+          phone.deviceName = msg.deviceName || phone.deviceName;
+          if (sec) {
+            phone.sectionId = sec.id;
+            phone.sectionName = sec.name;
+          }
+          phone.scanCount += 1;
+          this.emitPhones();
+        }
+        const ack = await this.callbacks.onClientCommitCount(pid, msg);
+        try {
+          if (conn.open) conn.send(ack);
+        } catch {
+          // ignore
+        }
       } else if (msg.type === 'CLIENT_SCAN') {
         if (phone) {
           const m = this.callbacks.getSessionMeta();
@@ -272,6 +315,7 @@ export interface ClientCallbacks {
   onStatusChange: (status: 'connecting' | 'connected' | 'disconnected' | 'error', error?: string) => void;
   onWelcome: (msg: Extract<StocktakePeerHostMessage, { type: 'HOST_WELCOME' }>) => void;
   onSectionsSync: (msg: Extract<StocktakePeerHostMessage, { type: 'SECTIONS_SYNC' }>) => void;
+  onLookupResult?: (msg: Extract<StocktakePeerHostMessage, { type: 'LOOKUP_RESULT' }>) => void;
   onScanAck: (msg: Extract<StocktakePeerHostMessage, { type: 'SCAN_ACK' }>) => void;
   onQueueChange?: (pendingCount: number) => void;
 }
@@ -313,6 +357,7 @@ export class StocktakePeerClient {
         if (!msg || typeof msg !== 'object') return;
         if (msg.type === 'HOST_WELCOME') this.callbacks.onWelcome(msg);
         else if (msg.type === 'SECTIONS_SYNC') this.callbacks.onSectionsSync(msg);
+        else if (msg.type === 'LOOKUP_RESULT') this.callbacks.onLookupResult?.(msg);
         else if (msg.type === 'SCAN_ACK') this.callbacks.onScanAck(msg);
       });
 
@@ -345,7 +390,7 @@ export class StocktakePeerClient {
         // fall through to queue
       }
     }
-    if (msg.type === 'CLIENT_SCAN' || msg.type === 'CLIENT_UNDO_SCAN') {
+    if (msg.type === 'CLIENT_SCAN' || msg.type === 'CLIENT_COMMIT_COUNT' || msg.type === 'CLIENT_UNDO_SCAN') {
       this.pendingQueue.push(msg);
       this.callbacks.onQueueChange?.(this.pendingQueue.length);
     }

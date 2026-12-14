@@ -568,9 +568,11 @@ export interface StocktakeCatalogProduct {
 export interface StocktakeItemRecord {
   /** Map of sectionId -> counted quantity in that shelf/section */
   sectionCounts: Record<string, number>;
+  /** Per-shelf lock map so locking Shelf 1 never blocks counting the same medicine on Shelf 2 */
+  lockedSections?: Record<string, boolean>;
   /** True when user explicitly counted/edited/confirmed the item (even if counted qty is 0) */
   explicitlyCounted: boolean;
-  /** True when locked/confirmed against further edits or scans */
+  /** True when locked/confirmed (any locked shelf or full item lock) */
   locked: boolean;
   lockedAt?: number;
   lastCountedAt?: number;
@@ -640,6 +642,7 @@ export interface StocktakeComputedItem {
   status: StocktakeStatus;
   hasBeenCounted: boolean;
   locked: boolean;
+  lockedSections?: Record<string, boolean>;
   isUnknown: boolean;
   sectionCounts: Record<string, number>;
   sectionSummaryText: string;
@@ -719,6 +722,27 @@ export type StocktakePeerHostMessage =
       blindCount: boolean;
     }
   | {
+      type: 'LOOKUP_RESULT';
+      requestId: string;
+      found: boolean;
+      isUnknown: boolean;
+      productKey?: string;
+      productName: string;
+      parsedCode: string;
+      category: string;
+      salePrice: number;
+      costPrice: number;
+      sectionId: string;
+      sectionName: string;
+      currentSectionQty: number;
+      otherShelvesQty: number;
+      otherShelvesSummary: string;
+      totalCountedQty: number;
+      sectionLocked: boolean;
+      systemStock?: number;
+      currencyCode: string;
+    }
+  | {
       type: 'SCAN_ACK';
       requestId: string;
       ok: boolean;
@@ -755,6 +779,27 @@ export type StocktakePeerClientMessage =
       type: 'CLIENT_CREATE_SECTION';
       requestId: string;
       name: string;
+      deviceName: string;
+    }
+  | {
+      type: 'CLIENT_LOOKUP';
+      requestId: string;
+      rawCode: string;
+      sectionId: string;
+      deviceName: string;
+    }
+  | {
+      type: 'CLIENT_COMMIT_COUNT';
+      requestId: string;
+      productKey?: string;
+      rawCode: string;
+      parsedCode: string;
+      sectionId: string;
+      mode: 'set' | 'add';
+      qty: number;
+      lock: boolean;
+      unlockFirst?: boolean;
+      customName?: string;
       deviceName: string;
     }
   | {

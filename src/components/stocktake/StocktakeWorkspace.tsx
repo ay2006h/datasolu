@@ -26,14 +26,17 @@ import {
   addSectionToSession,
   addUnknownBarcodeAndCount,
   applyProductCountDelta,
+  commitProductSectionCount,
   computeAllStocktakeItems,
   computeStocktakeSummary,
   createStocktakeSessionFromSnapshot,
   createStocktakeSessionFromWorkbook,
   deleteSectionFromSession,
+  isSectionLocked,
   lockAllCountedInSession,
   refreshSessionCatalogFromSnapshot,
   renameSectionInSession,
+  roundQty,
   setItemSectionQtyInSession,
   toggleItemLockInSession,
 } from '../../utils/stocktakeEngine';
@@ -57,6 +60,7 @@ import { StocktakeSectionsAndScan } from './StocktakeSectionsAndScan';
 import { StocktakeItemsTable } from './StocktakeItemsTable';
 import { StocktakePhoneConnectModal } from './StocktakePhoneConnectModal';
 import { MobileScannerView } from './MobileScannerView';
+import { ScanLookupPayload } from './ScanQuantityModal';
 
 interface StocktakeWorkspaceProps {
   activeSubTab: string;
@@ -373,6 +377,217 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
     [isAr, updateActiveSession]
   );
 
+  const buildLookupPayload = useCallback(
+    async (
+      rawCode: string,
+      sectionId: string,
+      knownProductKey?: string
+    ): Promise<ScanLookupPayload> => {
+      const cur = activeSessionRef.current!;
+      const sec = cur.sections.find((s) => s.id === sectionId) || cur.sections[0];
+      const secId = sec?.id || sectionId;
+      const secMap = new Map(cur.sections.map((s) => [s.id, s.name]));
+
+      let product = knownProductKey
+        ? cur.products.find((p) => p.key === knownProductKey) || null
+        : null;
+
+      let parsedCode = rawCode.trim();
+      if (!product) {
+        const idx = buildCatalogBarcodeIndex(cur.products);
+        const match = matchCodeInBarcodeIndex(rawCode, idx);
+        parsedCode = match.parsed.code || rawCode.trim();
+        if (match.productKey) {
+          product = cur.products.find((p) => p.key === match.productKey) || null;
+        }
+      }
+
+      if (!product && parsedCode && extensionReadyRef.current) {
+        const lookup = await lookupBarcodeInJuleb(parsedCode);
+        if (lookup.ok && !lookup.notFound && lookup.product) {
+          const jp = lookup.product;
+          const fetched: StocktakeCatalogProduct = {
+            key: `p_${jp.id}`,
+            productId: jp.id,
+            name: jp.name,
+            code: jp.code || '',
+            barcode: jp.barcode || parsedCode,
+            gtin: jp.gtin || undefined,
+            extraBarcodes: jp.extraBarcodes,
+            category: jp.category || 'عام',
+            salePrice: Number(jp.salePrice) || 0,
+            costPrice: Number(jp.costPrice) || 0,
+            systemStock: Number(jp.onHand) || 0,
+            isUnknown: false,
+          };
+          updateActiveSession((latest) => {
+            if (latest.products.some((x) => x.key === fetched.key)) return latest;
+            return { ...latest, products: [fetched, ...latest.products] };
+          });
+          product = fetched;
+        }
+      }
+
+      const latestSession = activeSessionRef.current || cur;
+      const rec = product ? latestSession.records[product.key] : undefined;
+      const currentSectionQty = rec ? roundQty(rec.sectionCounts[secId] || 0) : 0;
+      let otherShelvesQty = 0;
+      const otherParts: string[] = [];
+      if (rec) {
+        for (const [sid, qty] of Object.entries(rec.sectionCounts)) {
+          if (sid === secId) continue;
+          const q = roundQty(Number(qty) || 0);
+          if (q > 0) {
+            otherShelvesQty = roundQty(otherShelvesQty + q);
+            otherParts.push(`${secMap.get(sid) || sid}: ${q}`);
+          }
+        }
+      }
+
+      return {
+        found: Boolean(product),
+        isUnknown: Boolean(product?.isUnknown),
+        productKey: product?.key,
+        productName: product ? product.name : parsedCode,
+        rawCode,
+        parsedCode,
+        category: product?.category || (isAr ? 'غير معرّف' : 'Unknown'),
+        salePrice: product?.salePrice || 0,
+        costPrice: product?.costPrice || 0,
+        systemStock: product?.systemStock || 0,
+        sectionId: secId,
+        sectionName: sec?.name || '',
+        currentSectionQty,
+        otherShelvesQty,
+        otherShelvesSummary: otherParts.join(' • '),
+        sectionLocked: isSectionLocked(rec, secId),
+        currencyCode: latestSession.currencyCode,
+      };
+    },
+    [isAr, updateActiveSession]
+  );
+
+  const commitModalCount = useCallback(
+    (params: {
+      productKey?: string;
+      rawCode: string;
+      parsedCode: string;
+      sectionId: string;
+      mode: 'set' | 'add';
+      qty: number;
+      lock: boolean;
+      unlockFirst?: boolean;
+      customName?: string;
+      deviceName: string;
+      source: 'pc_scanner' | 'pc_manual' | 'phone_camera' | 'phone_manual';
+    }): {
+      ok: boolean;
+      blockedByLock?: boolean;
+      isUnknown?: boolean;
+      productName: string;
+      sectionQty: number;
+      totalCountedQty: number;
+      systemStock: number;
+      diffQty: number;
+      message: string;
+    } => {
+      const cur = activeSessionRef.current!;
+      if (params.productKey) {
+        const prod = cur.products.find((p) => p.key === params.productKey);
+        if (prod) {
+          let res = {
+            session: cur,
+            blockedByLock: false,
+            newSectionQty: 0,
+            newTotalQty: 0,
+          };
+          updateActiveSession((latest) => {
+            res = commitProductSectionCount(latest, {
+              productKey: prod.key,
+              sectionId: params.sectionId,
+              mode: params.mode,
+              qty: params.qty,
+              lock: params.lock,
+              unlockFirst: params.unlockFirst,
+              rawCode: params.rawCode,
+              parsedCode: params.parsedCode,
+              deviceName: params.deviceName,
+              source: params.source,
+            });
+            return res.session;
+          });
+
+          if (res.blockedByLock) {
+            return {
+              ok: false,
+              blockedByLock: true,
+              isUnknown: Boolean(prod.isUnknown),
+              productName: prod.name,
+              sectionQty: res.newSectionQty,
+              totalCountedQty: res.newTotalQty,
+              systemStock: prod.systemStock,
+              diffQty: roundQty(res.newTotalQty - prod.systemStock),
+              message: isAr
+                ? `الصنف «${prod.name}» مثبّت في هذا الرف.`
+                : `"${prod.name}" is locked in this shelf.`,
+            };
+          }
+
+          const diffQty = roundQty(res.newTotalQty - prod.systemStock);
+          return {
+            ok: true,
+            isUnknown: Boolean(prod.isUnknown),
+            productName: prod.name,
+            sectionQty: res.newSectionQty,
+            totalCountedQty: res.newTotalQty,
+            systemStock: prod.systemStock,
+            diffQty,
+            message: isAr
+              ? `تم حفظ${params.lock ? ' وتثبيت' : ''} «${prod.name}» (الرف: ${res.newSectionQty} • الإجمالي: ${res.newTotalQty})`
+              : `Saved${params.lock ? ' & locked' : ''} "${prod.name}" (Shelf: ${res.newSectionQty}, Total: ${res.newTotalQty})`,
+          };
+        }
+      }
+
+      // Register unknown item and optionally lock this section
+      let unkName = params.customName || params.parsedCode;
+      let secQty = params.qty;
+      let totalQty = params.qty;
+      updateActiveSession((latest) => {
+        const added = addUnknownBarcodeAndCount(latest, {
+          parsedCode: params.parsedCode,
+          rawCode: params.rawCode,
+          qty: params.qty,
+          sectionId: params.sectionId,
+          deviceName: params.deviceName,
+          source: params.source,
+          customName: params.customName,
+        });
+        unkName = added.product.name;
+        secQty = added.newSectionQty;
+        totalQty = added.newTotalQty;
+        if (params.lock) {
+          return toggleItemLockInSession(added.session, added.product.key, true, params.sectionId);
+        }
+        return added.session;
+      });
+
+      return {
+        ok: true,
+        isUnknown: true,
+        productName: unkName,
+        sectionQty: secQty,
+        totalCountedQty: totalQty,
+        systemStock: 0,
+        diffQty: totalQty,
+        message: isAr
+          ? `تم تسجيل وتثبيت صنف غير معرّف «${unkName}» (${secQty})`
+          : `Registered unknown "${unkName}" (${secQty})`,
+      };
+    },
+    [isAr, updateActiveSession]
+  );
+
   // Start / Restart PeerJS Host
   const startHost = useCallback(
     (codeOverride?: string) => {
@@ -389,6 +604,67 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
             blindCount: Boolean(s?.blindCountForPhones),
             sections: s?.sections || [],
             currencyCode: s?.currencyCode || 'SAR',
+          };
+        },
+        onClientLookup: async (_peerId, msg) => {
+          const payload = await buildLookupPayload(msg.rawCode, msg.sectionId);
+          const blind = Boolean(activeSessionRef.current?.blindCountForPhones);
+          return {
+            type: 'LOOKUP_RESULT',
+            requestId: msg.requestId,
+            found: payload.found,
+            isUnknown: payload.isUnknown,
+            productKey: payload.productKey,
+            productName: payload.productName,
+            parsedCode: payload.parsedCode,
+            category: payload.category,
+            salePrice: payload.salePrice,
+            costPrice: payload.costPrice,
+            sectionId: payload.sectionId,
+            sectionName: payload.sectionName,
+            currentSectionQty: payload.currentSectionQty,
+            otherShelvesQty: payload.otherShelvesQty,
+            otherShelvesSummary: payload.otherShelvesSummary,
+            totalCountedQty: roundQty(payload.currentSectionQty + payload.otherShelvesQty),
+            sectionLocked: payload.sectionLocked,
+            systemStock: blind ? undefined : payload.systemStock,
+            currencyCode: payload.currencyCode,
+          };
+        },
+        onClientCommitCount: async (_peerId, msg) => {
+          const cur = activeSessionRef.current;
+          const sec = cur?.sections.find((s) => s.id === msg.sectionId) || cur?.sections[0];
+          const secId = sec?.id || msg.sectionId;
+          const res = commitModalCount({
+            productKey: msg.productKey,
+            rawCode: msg.rawCode,
+            parsedCode: msg.parsedCode,
+            sectionId: secId,
+            mode: msg.mode,
+            qty: msg.qty,
+            lock: msg.lock,
+            unlockFirst: msg.unlockFirst,
+            customName: msg.customName,
+            deviceName: msg.deviceName || 'Phone',
+            source: 'phone_camera',
+          });
+          const blind = Boolean(activeSessionRef.current?.blindCountForPhones);
+          return {
+            type: 'SCAN_ACK',
+            requestId: msg.requestId,
+            ok: res.ok,
+            blockedByLock: res.blockedByLock,
+            isUnknown: res.isUnknown,
+            productName: res.productName,
+            parsedCode: msg.parsedCode,
+            sectionId: secId,
+            sectionName: sec?.name || '',
+            sectionQty: res.sectionQty,
+            totalCountedQty: res.totalCountedQty,
+            systemStock: blind ? undefined : res.systemStock,
+            diffQty: blind ? undefined : res.diffQty,
+            locked: msg.lock,
+            message: res.message,
           };
         },
         onClientScan: async (_peerId, msg) => {
@@ -780,6 +1056,20 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
           onLockSection={(secId) =>
             updateActiveSession((s) => lockAllCountedInSession(s, secId))
           }
+          onLookupForModal={(rawCode, sectionId, knownProductKey) =>
+            buildLookupPayload(rawCode, sectionId, knownProductKey)
+          }
+          onCommitModalCount={(params) => {
+            const res = commitModalCount({
+              ...params,
+              deviceName: isAr ? 'الكمبيوتر' : 'PC',
+              source: 'pc_scanner',
+            });
+            if (res.blockedByLock) playScanSound('locked');
+            else if (res.isUnknown) playScanSound('unknown');
+            else playScanSound('success');
+            return res;
+          }}
           onScanBarcode={(rawCode, qty, sectionId) =>
             processBarcodeScan({
               rawCode,
@@ -828,8 +1118,8 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
               }).session
             )
           }
-          onToggleLock={(productKey) =>
-            updateActiveSession((s) => toggleItemLockInSession(s, productKey))
+          onToggleLock={(productKey, sectionId) =>
+            updateActiveSession((s) => toggleItemLockInSession(s, productKey, undefined, sectionId))
           }
         />
       )}

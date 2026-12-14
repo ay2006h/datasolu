@@ -11,6 +11,7 @@ import {
 import { StocktakeComputedItem, StocktakeSession } from '../../types';
 import { extractGtinFromScan } from '../../utils/gs1Parser';
 import { formatCurrency } from '../../utils/currencyManager';
+import { isSectionLocked } from '../../utils/stocktakeEngine';
 import { usePagination } from '../../hooks/usePagination';
 import { Pagination } from '../ui/Pagination';
 
@@ -408,6 +409,10 @@ export const StocktakeItemsTable: React.FC<StocktakeItemsTableProps> = ({
             ) : (
               pageItems.map((it) => {
                 const secQty = activeSecId ? Number(it.sectionCounts[activeSecId]) || 0 : 0;
+                const activeSecLocked = activeSecId
+                  ? isSectionLocked(session.records[it.key], activeSecId)
+                  : it.locked;
+                const activeShelvesCount = Object.values(it.sectionCounts).filter((q) => (Number(q) || 0) > 0).length;
                 return (
                   <tr
                     key={it.key}
@@ -417,11 +422,13 @@ export const StocktakeItemsTable: React.FC<StocktakeItemsTableProps> = ({
                         : 'hover:bg-slate-50/70 dark:hover:bg-slate-900/40'
                     }
                   >
-                    <td className="py-2.5 px-2 max-w-[230px]">
+                    <td className="py-2.5 px-2 max-w-[250px]">
                       <div className="font-bold text-slate-900 dark:text-white truncate">{it.name}</div>
                       {it.sectionSummaryText && (
                         <div className="text-[10px] text-brand-600 dark:text-brand-400 truncate">
-                          {it.sectionSummaryText}
+                          {activeShelvesCount > 1
+                            ? `${isAr ? `مجموع ${activeShelvesCount} أرفف:` : `${activeShelvesCount} shelves:`} ${it.sectionSummaryText}`
+                            : it.sectionSummaryText}
                         </div>
                       )}
                     </td>
@@ -434,7 +441,7 @@ export const StocktakeItemsTable: React.FC<StocktakeItemsTableProps> = ({
                       {it.systemStock}
                     </td>
                     <td className="py-2.5 px-2 text-center">
-                      {it.locked || !activeSecId ? (
+                      {activeSecLocked || !activeSecId ? (
                         <span className="font-black text-slate-900 dark:text-white">
                           {it.hasBeenCounted ? it.countedQty : '-'}
                         </span>
@@ -452,7 +459,9 @@ export const StocktakeItemsTable: React.FC<StocktakeItemsTableProps> = ({
                             title={isAr ? 'الكمية في الرف النشط' : 'Qty in active shelf'}
                           />
                           {it.countedQty !== secQty && (
-                            <span className="text-[10px] font-bold text-brand-600">({it.countedQty})</span>
+                            <span className="text-[10px] font-black text-brand-600" title={isAr ? 'إجمالي كل الأرفف' : 'All shelves total'}>
+                              ({isAr ? 'إجمالي:' : 'Total:'} {it.countedQty})
+                            </span>
                           )}
                         </div>
                       )}

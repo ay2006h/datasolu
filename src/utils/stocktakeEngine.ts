@@ -259,6 +259,7 @@ export function computeStocktakeItem(
     status,
     hasBeenCounted,
     locked: Boolean(record?.locked),
+    lockedSections: record?.lockedSections || {},
     isUnknown: Boolean(product.isUnknown),
     sectionCounts,
     sectionSummaryText: parts.join(' • '),
@@ -438,6 +439,156 @@ export function computeStocktakeSummary(
 // SESSION MUTATION HELPERS (PURE FUNCTIONS)
 // ============================================================================
 
+export function isSectionLocked(
+  rec: StocktakeItemRecord | undefined,
+  sectionId: string
+): boolean {
+  if (!rec) return false;
+  if (rec.lockedSections && Object.keys(rec.lockedSections).length > 0) {
+    return Boolean(rec.lockedSections[sectionId]);
+  }
+  if (rec.locked) {
+    return (
+      (Number(rec.sectionCounts[sectionId]) || 0) > 0 ||
+      Object.keys(rec.sectionCounts).length === 0
+    );
+  }
+  return false;
+}
+
+export function commitProductSectionCount(
+  session: StocktakeSession,
+  params: {
+    productKey: string;
+    sectionId: string;
+    mode: 'set' | 'add';
+    qty: number;
+    lock: boolean;
+    unlockFirst?: boolean;
+    rawCode: string;
+    parsedCode: string;
+    deviceName: string;
+    source: StocktakeScanEvent['source'];
+  }
+): {
+  session: StocktakeSession;
+  blockedByLock: boolean;
+  newSectionQty: number;
+  newTotalQty: number;
+} {
+  const product = session.products.find((p) => p.key === params.productKey);
+  if (!product) {
+    return { session, blockedByLock: false, newSectionQty: 0, newTotalQty: 0 };
+  }
+
+  const prevRec: StocktakeItemRecord = session.records[product.key] || {
+    sectionCounts: {},
+    lockedSections: {},
+    explicitlyCounted: false,
+    locked: false,
+  };
+
+  const section = session.sections.find((s) => s.id === params.sectionId);
+  const sectionName = section ? section.name : params.sectionId;
+  const curSecQty = roundQty(prevRec.sectionCounts[params.sectionId] || 0);
+
+  if (isSectionLocked(prevRec, params.sectionId) && !params.unlockFirst) {
+    const curTotal = Object.values(prevRec.sectionCounts).reduce(
+      (a, b) => roundQty(a + (Number(b) || 0)),
+      0
+    );
+    const blockedEvent: StocktakeScanEvent = {
+      id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: Date.now(),
+      sectionId: params.sectionId,
+      sectionName,
+      productKey: product.key,
+      productName: product.name,
+      rawCode: params.rawCode,
+      parsedCode: params.parsedCode,
+      qtyDelta: params.qty,
+      deviceName: params.deviceName,
+      source: params.source,
+      status: 'locked_blocked',
+    };
+    return {
+      session: {
+        ...session,
+        scanLogs: [blockedEvent, ...session.scanLogs].slice(0, 500),
+      },
+      blockedByLock: true,
+      newSectionQty: curSecQty,
+      newTotalQty: curTotal,
+    };
+  }
+
+  const rawTarget =
+    params.mode === 'add' ? roundQty(curSecQty + params.qty) : roundQty(params.qty);
+  const nextSecQty = Math.max(0, rawTarget);
+  const qtyDelta = roundQty(nextSecQty - curSecQty);
+
+  const nextSectionCounts = { ...prevRec.sectionCounts };
+  if (nextSecQty > 0) {
+    nextSectionCounts[params.sectionId] = nextSecQty;
+  } else {
+    delete nextSectionCounts[params.sectionId];
+  }
+
+  const nextLockedSections: Record<string, boolean> = { ...(prevRec.lockedSections || {}) };
+  if (params.lock) {
+    nextLockedSections[params.sectionId] = true;
+  } else {
+    delete nextLockedSections[params.sectionId];
+  }
+  const anyLocked = Object.values(nextLockedSections).some(Boolean);
+  const nextTotal = Object.values(nextSectionCounts).reduce(
+    (a, b) => roundQty(a + (Number(b) || 0)),
+    0
+  );
+  const now = Date.now();
+
+  const nextRec: StocktakeItemRecord = {
+    ...prevRec,
+    sectionCounts: nextSectionCounts,
+    lockedSections: nextLockedSections,
+    explicitlyCounted: true,
+    locked: anyLocked,
+    lockedAt: anyLocked ? now : undefined,
+    lastCountedAt: now,
+    lastDevice: params.deviceName,
+  };
+
+  const ev: StocktakeScanEvent = {
+    id: `ev_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: now,
+    sectionId: params.sectionId,
+    sectionName,
+    productKey: product.key,
+    productName: product.name,
+    rawCode: params.rawCode,
+    parsedCode: params.parsedCode,
+    qtyDelta,
+    deviceName: params.deviceName,
+    source: params.source,
+    status: product.isUnknown ? 'unknown_added' : 'counted',
+  };
+
+  return {
+    session: {
+      ...session,
+      updatedAt: now,
+      records: {
+        ...session.records,
+        [product.key]: nextRec,
+      },
+      scanLogs: [ev, ...session.scanLogs].slice(0, 500),
+    },
+    blockedByLock: false,
+    newSectionQty: nextSecQty,
+    newTotalQty: nextTotal,
+  };
+}
+
 export function applyProductCountDelta(
   session: StocktakeSession,
   params: {
@@ -470,7 +621,7 @@ export function applyProductCountDelta(
   const section = session.sections.find((s) => s.id === params.sectionId);
   const sectionName = section ? section.name : params.sectionId;
 
-  if (prevRec.locked) {
+  if (isSectionLocked(prevRec, params.sectionId)) {
     const curSecQty = roundQty(prevRec.sectionCounts[params.sectionId] || 0);
     const curTotal = Object.values(prevRec.sectionCounts).reduce((a, b) => roundQty(a + (Number(b) || 0)), 0);
     const blockedEvent: StocktakeScanEvent = {
@@ -565,7 +716,7 @@ export function setItemSectionQtyInSession(
     explicitlyCounted: false,
     locked: false,
   };
-  if (prevRec.locked) return { session, blockedByLock: true };
+  if (isSectionLocked(prevRec, params.sectionId)) return { session, blockedByLock: true };
 
   const cleanQty = Math.max(0, roundQty(params.qty));
   const nextSectionCounts = { ...prevRec.sectionCounts };
@@ -709,15 +860,52 @@ export function addUnknownBarcodeAndCount(
 export function toggleItemLockInSession(
   session: StocktakeSession,
   productKey: string,
-  forceState?: boolean
+  forceState?: boolean,
+  sectionId?: string
 ): StocktakeSession {
   const prevRec: StocktakeItemRecord = session.records[productKey] || {
     sectionCounts: {},
+    lockedSections: {},
     explicitlyCounted: false,
     locked: false,
   };
-  const nextLocked = forceState !== undefined ? forceState : !prevRec.locked;
   const now = Date.now();
+
+  if (sectionId) {
+    const nextLockedSections: Record<string, boolean> = { ...(prevRec.lockedSections || {}) };
+    if (prevRec.locked && Object.keys(nextLockedSections).length === 0) {
+      for (const sid of Object.keys(prevRec.sectionCounts)) {
+        if ((prevRec.sectionCounts[sid] || 0) > 0) nextLockedSections[sid] = true;
+      }
+    }
+    const curSecLocked = Boolean(nextLockedSections[sectionId]);
+    const nextSecLocked = forceState !== undefined ? forceState : !curSecLocked;
+    if (nextSecLocked) nextLockedSections[sectionId] = true;
+    else delete nextLockedSections[sectionId];
+    const anyLocked = Object.values(nextLockedSections).some(Boolean);
+    return {
+      ...session,
+      updatedAt: now,
+      records: {
+        ...session.records,
+        [productKey]: {
+          ...prevRec,
+          lockedSections: nextLockedSections,
+          explicitlyCounted: nextSecLocked ? true : prevRec.explicitlyCounted,
+          locked: anyLocked,
+          lockedAt: anyLocked ? now : undefined,
+        },
+      },
+    };
+  }
+
+  const nextLocked = forceState !== undefined ? forceState : !prevRec.locked;
+  const nextLockedSections: Record<string, boolean> = {};
+  if (nextLocked) {
+    for (const [sid, qty] of Object.entries(prevRec.sectionCounts)) {
+      if ((Number(qty) || 0) > 0) nextLockedSections[sid] = true;
+    }
+  }
   return {
     ...session,
     updatedAt: now,
@@ -725,6 +913,7 @@ export function toggleItemLockInSession(
       ...session.records,
       [productKey]: {
         ...prevRec,
+        lockedSections: nextLockedSections,
         explicitlyCounted: nextLocked ? true : prevRec.explicitlyCounted,
         locked: nextLocked,
         lockedAt: nextLocked ? now : undefined,
@@ -741,10 +930,24 @@ export function lockAllCountedInSession(
   const nextRecords: Record<string, StocktakeItemRecord> = { ...session.records };
   for (const [key, rec] of Object.entries(nextRecords)) {
     const total = Object.values(rec.sectionCounts).reduce((a, b) => a + (Number(b) || 0), 0);
-    const inTargetSection = sectionId ? (rec.sectionCounts[sectionId] || 0) > 0 : true;
-    if ((rec.explicitlyCounted || total > 0) && inTargetSection && !rec.locked) {
+    if (sectionId) {
+      if ((rec.sectionCounts[sectionId] || 0) > 0) {
+        const nextLs = { ...(rec.lockedSections || {}), [sectionId]: true };
+        nextRecords[key] = {
+          ...rec,
+          lockedSections: nextLs,
+          locked: true,
+          lockedAt: now,
+        };
+      }
+    } else if (rec.explicitlyCounted || total > 0) {
+      const nextLs: Record<string, boolean> = { ...(rec.lockedSections || {}) };
+      for (const [sid, qty] of Object.entries(rec.sectionCounts)) {
+        if ((Number(qty) || 0) > 0) nextLs[sid] = true;
+      }
       nextRecords[key] = {
         ...rec,
+        lockedSections: nextLs,
         locked: true,
         lockedAt: now,
       };
@@ -803,9 +1006,15 @@ export function deleteSectionFromSession(
   for (const [k, rec] of Object.entries(session.records)) {
     const nextSecCounts = { ...rec.sectionCounts };
     delete nextSecCounts[sectionId];
+    const nextLockedSections = { ...(rec.lockedSections || {}) };
+    delete nextLockedSections[sectionId];
+    const anyLocked = Object.values(nextLockedSections).some(Boolean);
     nextRecords[k] = {
       ...rec,
       sectionCounts: nextSecCounts,
+      lockedSections: nextLockedSections,
+      locked: anyLocked,
+      lockedAt: anyLocked ? rec.lockedAt : undefined,
     };
   }
   return {

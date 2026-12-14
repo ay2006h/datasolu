@@ -13,6 +13,10 @@ import {
   AlertCircle,
   CheckCircle2,
   Lock,
+  Unlock,
+  X,
+  Minus,
+  Loader2,
 } from 'lucide-react';
 import { StocktakePeerHostMessage, StocktakeSection } from '../../types';
 import { StocktakePeerClient } from '../../utils/stocktakePeerSync';
@@ -81,12 +85,24 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({ roomCode, 
   const [cameraError, setCameraError] = useState<string>('');
   const [recentScans, setRecentScans] = useState<RecentMobileScan[]>([]);
 
+  const [lookingUp, setLookingUp] = useState<boolean>(false);
+  const [modalLookup, setModalLookup] = useState<
+    (Extract<StocktakePeerHostMessage, { type: 'LOOKUP_RESULT' }> & { rawCode: string }) | null
+  >(null);
+  const [modalMode, setModalMode] = useState<'set' | 'add'>('set');
+  const [modalQtyStr, setModalQtyStr] = useState<string>('1');
+  const [modalCustomName, setModalCustomName] = useState<string>('');
+  const [modalAllowUnlock, setModalAllowUnlock] = useState<boolean>(false);
+
   const clientRef = useRef<StocktakePeerClient | null>(null);
   const qrRef = useRef<Html5Qrcode | null>(null);
   const lastScanRef = useRef<{ text: string; at: number }>({ text: '', at: 0 });
   const activeSectionRef = useRef<string>(activeSectionId);
   const deviceNameRef = useRef<string>(deviceName);
   const scanQtyRef = useRef<number>(scanQty);
+  const modalPausedRef = useRef<boolean>(false);
+  const pendingRawLookupRef = useRef<Map<string, { rawCode: string; timer: ReturnType<typeof setTimeout> }>>(new Map());
+  const pendingCommitQtyRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     activeSectionRef.current = activeSectionId;
@@ -127,7 +143,27 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({ roomCode, 
           prev && msg.sections.some((s) => s.id === prev) ? prev : msg.sections[0]?.id || ''
         );
       },
+      onLookupResult: (msg) => {
+        const meta = pendingRawLookupRef.current.get(msg.requestId);
+        if (meta) {
+          clearTimeout(meta.timer);
+          pendingRawLookupRef.current.delete(msg.requestId);
+        }
+        setLookingUp(false);
+        modalPausedRef.current = true;
+        setModalLookup({ ...msg, rawCode: meta?.rawCode || msg.parsedCode });
+        setModalMode(msg.currentSectionQty > 0 ? 'add' : 'set');
+        setModalQtyStr(String(scanQtyRef.current || 1));
+        setModalCustomName(msg.found ? msg.productName : `صنف غير معرّف (${msg.parsedCode})`);
+        setModalAllowUnlock(false);
+        if (msg.sectionLocked) playScanSound('locked');
+        else if (!msg.found) playScanSound('unknown');
+        else playScanSound('success');
+      },
       onScanAck: (ack: Extract<StocktakePeerHostMessage, { type: 'SCAN_ACK' }>) => {
+        const committedQty = pendingCommitQtyRef.current.get(ack.requestId);
+        if (committedQty !== undefined) pendingCommitQtyRef.current.delete(ack.requestId);
+
         if (ack.blockedByLock) {
           playScanSound('locked');
         } else if (!ack.ok) {
@@ -143,7 +179,7 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({ roomCode, 
             requestId: ack.requestId,
             productName: ack.productName,
             parsedCode: ack.parsedCode,
-            qty: scanQtyRef.current,
+            qty: committedQty ?? scanQtyRef.current,
             sectionId: ack.sectionId,
             sectionName: ack.sectionName,
             ok: ack.ok,
@@ -200,21 +236,72 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({ roomCode, 
     };
   }, [stopCamera]);
 
-  const sendScanToHost = useCallback((rawCode: string, qty: number) => {
-    const clean = rawCode.trim();
-    if (!clean) return;
-    const secId = activeSectionRef.current;
-    if (!secId) return;
-    const reqId = `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    clientRef.current?.send({
-      type: 'CLIENT_SCAN',
-      requestId: reqId,
-      rawCode: clean,
-      qty,
-      sectionId: secId,
-      deviceName: deviceNameRef.current || 'Phone',
-    });
+  const requestLookupOnHost = useCallback(
+    (rawCode: string) => {
+      const clean = rawCode.trim();
+      if (!clean) return;
+      const secId = activeSectionRef.current;
+      if (!secId) return;
+      const reqId = `lk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      modalPausedRef.current = true;
+      setLookingUp(true);
+
+      const timer = setTimeout(() => {
+        pendingRawLookupRef.current.delete(reqId);
+        setLookingUp(false);
+        modalPausedRef.current = false;
+      }, 4500);
+
+      pendingRawLookupRef.current.set(reqId, { rawCode: clean, timer });
+      const sent = clientRef.current?.send({
+        type: 'CLIENT_LOOKUP',
+        requestId: reqId,
+        rawCode: clean,
+        sectionId: secId,
+        deviceName: deviceNameRef.current || 'Phone',
+      });
+      if (!sent) {
+        clearTimeout(timer);
+        pendingRawLookupRef.current.delete(reqId);
+        setLookingUp(false);
+        modalPausedRef.current = false;
+      }
+    },
+    []
+  );
+
+  const closeMobileModal = useCallback(() => {
+    setModalLookup(null);
+    modalPausedRef.current = false;
+    lastScanRef.current = { text: '', at: Date.now() };
   }, []);
+
+  const commitMobileModal = useCallback(
+    (lock: boolean) => {
+      if (!modalLookup) return;
+      if (modalLookup.sectionLocked && !modalAllowUnlock) return;
+      const qtyVal = Math.max(0, Number(modalQtyStr) || 0);
+      const reqId = `cm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      pendingCommitQtyRef.current.set(reqId, qtyVal);
+
+      clientRef.current?.send({
+        type: 'CLIENT_COMMIT_COUNT',
+        requestId: reqId,
+        productKey: modalLookup.productKey,
+        rawCode: modalLookup.rawCode,
+        parsedCode: modalLookup.parsedCode,
+        sectionId: modalLookup.sectionId,
+        mode: modalMode,
+        qty: qtyVal,
+        lock,
+        unlockFirst: modalLookup.sectionLocked && modalAllowUnlock,
+        customName: !modalLookup.found ? modalCustomName.trim() : undefined,
+        deviceName: deviceNameRef.current || 'Phone',
+      });
+      closeMobileModal();
+    },
+    [modalLookup, modalAllowUnlock, modalQtyStr, modalMode, modalCustomName, closeMobileModal]
+  );
 
   const startCamera = async () => {
     setCameraError('');
@@ -233,6 +320,7 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({ roomCode, 
           aspectRatio: 1.333,
         },
         (decodedText) => {
+          if (modalPausedRef.current) return;
           const parsed = extractGtinFromScan(decodedText);
           const dedupeKey = parsed.code || decodedText;
           const now = Date.now();
@@ -243,7 +331,7 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({ roomCode, 
             return;
           }
           lastScanRef.current = { text: dedupeKey, at: now };
-          sendScanToHost(decodedText, scanQtyRef.current);
+          requestLookupOnHost(decodedText);
         },
         () => {
           // frame without barcode - ignore
@@ -264,7 +352,7 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({ roomCode, 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!manualCode.trim()) return;
-    sendScanToHost(manualCode, scanQty);
+    requestLookupOnHost(manualCode);
     setManualCode('');
   };
 
@@ -574,6 +662,244 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({ roomCode, 
           </div>
         </div>
       )}
+
+      {/* Looking Up Overlay */}
+      {lookingUp && (
+        <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="rounded-2xl bg-slate-900 border border-slate-700 p-6 text-center space-y-3 max-w-xs w-full">
+            <Loader2 className="w-8 h-8 text-brand-400 animate-spin mx-auto" />
+            <div className="text-sm font-black">
+              {isAr ? 'جاري البحث عن الصنف في جوليب...' : 'Looking up item in Juleb...'}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile Quantity & Lock Popup Modal */}
+      {modalLookup && (() => {
+        const numQty = Math.max(0, Number(modalQtyStr) || 0);
+        const projShelf =
+          modalMode === 'add'
+            ? Math.round((modalLookup.currentSectionQty + numQty) * 1000) / 1000
+            : Math.round(numQty * 1000) / 1000;
+        const projTotal = Math.round((modalLookup.otherShelvesQty + projShelf) * 1000) / 1000;
+        const projDiff =
+          modalLookup.systemStock !== undefined
+            ? Math.round((projTotal - modalLookup.systemStock) * 1000) / 1000
+            : undefined;
+        const lockedBlocked = modalLookup.sectionLocked && !modalAllowUnlock;
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-end sm:items-center justify-center p-3">
+            <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-4 space-y-3.5 shadow-2xl">
+              <div className="flex items-start justify-between gap-2 border-b border-slate-800 pb-2.5">
+                <div className="min-w-0 space-y-1">
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-brand-950 text-brand-300 border border-brand-800 text-[10px] font-black">
+                    <Layers className="w-3 h-3" />
+                    <span>{modalLookup.sectionName}</span>
+                  </span>
+                  {modalLookup.found ? (
+                    <div className="text-base font-black text-white leading-snug">
+                      {modalLookup.productName}
+                    </div>
+                  ) : (
+                    <input
+                      type="text"
+                      value={modalCustomName}
+                      onChange={(e) => setModalCustomName(e.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded-xl bg-slate-950 border border-purple-700 text-sm font-black text-white"
+                    />
+                  )}
+                  <div className="text-[11px] font-mono text-slate-400" dir="ltr">
+                    {modalLookup.parsedCode} • {modalLookup.category}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={closeMobileModal}
+                  className="p-1.5 rounded-lg bg-slate-800 text-slate-400"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {modalLookup.sectionLocked && (
+                <div className="p-2.5 rounded-xl bg-amber-950/60 border border-amber-700 text-amber-200 text-xs flex items-center justify-between gap-2">
+                  <span className="font-bold">
+                    {modalAllowUnlock
+                      ? isAr
+                        ? `تم فك القفل مؤقتاً للتعديل (الحالي: ${modalLookup.currentSectionQty})`
+                        : `Unlocked for edit (Current: ${modalLookup.currentSectionQty})`
+                      : isAr
+                      ? `مثبّت في هذا الرف (${modalLookup.currentSectionQty})`
+                      : `Locked in this shelf (${modalLookup.currentSectionQty})`}
+                  </span>
+                  {!modalAllowUnlock && (
+                    <button
+                      type="button"
+                      onClick={() => setModalAllowUnlock(true)}
+                      className="px-2.5 py-1 rounded-lg bg-amber-600 text-white text-[11px] font-extrabold flex items-center gap-1 flex-shrink-0"
+                    >
+                      <Unlock className="w-3 h-3" />
+                      <span>{isAr ? 'فك التثبيت' : 'Unlock'}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {modalLookup.currentSectionQty > 0 && (
+                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-950 border border-slate-800 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setModalMode('add');
+                      setModalQtyStr('1');
+                    }}
+                    className={`py-1.5 rounded-lg font-extrabold ${
+                      modalMode === 'add' ? 'bg-brand-600 text-white' : 'text-slate-400'
+                    }`}
+                  >
+                    {isAr ? `إضافة (+ على ${modalLookup.currentSectionQty})` : `Add (+ ${modalLookup.currentSectionQty})`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setModalMode('set');
+                      setModalQtyStr(String(modalLookup.currentSectionQty));
+                    }}
+                    className={`py-1.5 rounded-lg font-extrabold ${
+                      modalMode === 'set' ? 'bg-brand-600 text-white' : 'text-slate-400'
+                    }`}
+                  >
+                    {isAr ? 'تعيين عدد الرف (=)' : 'Set Shelf Qty (=)'}
+                  </button>
+                </div>
+              )}
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={lockedBlocked}
+                  onClick={() => setModalQtyStr(String(Math.max(0, numQty - 1)))}
+                  className="w-12 h-12 rounded-xl bg-slate-800 font-black flex items-center justify-center disabled:opacity-40"
+                >
+                  <Minus className="w-5 h-5" />
+                </button>
+                <input
+                  type="number"
+                  step="any"
+                  min={0}
+                  disabled={lockedBlocked}
+                  value={modalQtyStr}
+                  onChange={(e) => setModalQtyStr(e.target.value)}
+                  onFocus={(e) => e.target.select()}
+                  autoFocus
+                  className="flex-1 h-12 rounded-xl bg-slate-950 border-2 border-brand-500 text-center text-2xl font-black text-white focus:outline-none disabled:opacity-50"
+                />
+                <button
+                  type="button"
+                  disabled={lockedBlocked}
+                  onClick={() => setModalQtyStr(String(numQty + 1))}
+                  className="w-12 h-12 rounded-xl bg-slate-800 font-black flex items-center justify-center disabled:opacity-40"
+                >
+                  <Plus className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="flex items-center justify-center gap-2 text-xs">
+                {[1, 5, 10, 20].map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    disabled={lockedBlocked}
+                    onClick={() => setModalQtyStr(String(numQty + n))}
+                    className="px-3 py-1 rounded-lg bg-slate-800 font-extrabold text-slate-200 disabled:opacity-40"
+                  >
+                    +{n}
+                  </button>
+                ))}
+              </div>
+
+              <div className="rounded-xl bg-slate-950 border border-slate-800 p-3 space-y-1.5 text-xs">
+                <div className="grid grid-cols-3 gap-2 text-center">
+                  <div>
+                    <div className="text-[10px] text-slate-400">{isAr ? 'هذا الرف' : 'Shelf'}</div>
+                    <div className="font-black text-white">{projShelf}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-400">{isAr ? 'أرفف أخرى' : 'Others'}</div>
+                    <div className="font-black text-brand-400">{modalLookup.otherShelvesQty}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-brand-300">{isAr ? 'الإجمالي الكلي' : 'All Total'}</div>
+                    <div className="font-black text-brand-300">{projTotal}</div>
+                  </div>
+                </div>
+
+                {modalLookup.otherShelvesSummary && (
+                  <div className="text-[10px] text-brand-300 bg-brand-950/40 px-2 py-1 rounded-lg">
+                    {modalLookup.otherShelvesSummary}
+                  </div>
+                )}
+
+                {!blindCount && projDiff !== undefined && (
+                  <div className="flex items-center justify-between pt-1.5 border-t border-slate-800 text-[11px]">
+                    <span className="text-slate-400">
+                      {isAr ? 'رصيد جوليب:' : 'Juleb:'}{' '}
+                      <strong className="text-white">{modalLookup.systemStock}</strong>
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full font-black ${
+                        projDiff === 0
+                          ? 'bg-emerald-950 text-emerald-300'
+                          : projDiff > 0
+                          ? 'bg-sky-950 text-sky-300'
+                          : 'bg-rose-950 text-rose-300'
+                      }`}
+                    >
+                      {projDiff === 0
+                        ? isAr ? 'مطابق' : 'Exact'
+                        : projDiff > 0
+                        ? `+${projDiff}`
+                        : projDiff}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-col gap-2">
+                <button
+                  type="button"
+                  disabled={lockedBlocked}
+                  onClick={() => commitMobileModal(true)}
+                  className="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-40 text-white text-sm font-black flex items-center justify-center gap-1.5"
+                >
+                  <Lock className="w-4 h-4" />
+                  <span>{isAr ? 'حفظ وتثبيت الكمية' : 'Save & Lock Qty'}</span>
+                </button>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={lockedBlocked}
+                    onClick={() => commitMobileModal(false)}
+                    className="py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-xs font-extrabold flex items-center justify-center gap-1"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>{isAr ? 'حفظ بدون تثبيت' : 'Save Only'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={closeMobileModal}
+                    className="py-2.5 rounded-xl bg-slate-800 text-slate-300 text-xs font-extrabold"
+                  >
+                    {isAr ? 'إلغاء' : 'Cancel'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

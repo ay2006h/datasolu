@@ -22,6 +22,8 @@ import {
 } from '../../types';
 import { extractGtinFromScan } from '../../utils/gs1Parser';
 import { formatCurrency } from '../../utils/currencyManager';
+import { isSectionLocked } from '../../utils/stocktakeEngine';
+import { ScanLookupPayload, ScanQuantityModal } from './ScanQuantityModal';
 
 interface StocktakeSectionsAndScanProps {
   session: StocktakeSession;
@@ -33,6 +35,26 @@ interface StocktakeSectionsAndScanProps {
   onRenameSection: (sectionId: string, newName: string) => void;
   onDeleteSection: (sectionId: string) => void;
   onLockSection: (sectionId: string) => void;
+  onLookupForModal: (
+    rawCode: string,
+    sectionId: string,
+    knownProductKey?: string
+  ) => Promise<ScanLookupPayload>;
+  onCommitModalCount: (params: {
+    productKey?: string;
+    rawCode: string;
+    parsedCode: string;
+    sectionId: string;
+    mode: 'set' | 'add';
+    qty: number;
+    lock: boolean;
+    unlockFirst?: boolean;
+    customName?: string;
+  }) => {
+    ok: boolean;
+    message: string;
+    blockedByLock?: boolean;
+  };
   onScanBarcode: (rawCode: string, qty: number, sectionId: string) => Promise<{
     ok: boolean;
     message: string;
@@ -43,7 +65,7 @@ interface StocktakeSectionsAndScanProps {
   onRegisterUnknown: (parsedCode: string, qty: number, sectionId: string, customName?: string) => void;
   onCountCatalogProduct: (product: StocktakeCatalogProduct, qty: number, sectionId: string) => void;
   onSetItemSectionQty: (productKey: string, sectionId: string, qty: number) => void;
-  onToggleLock: (productKey: string) => void;
+  onToggleLock: (productKey: string, sectionId?: string) => void;
 }
 
 export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> = ({
@@ -56,6 +78,8 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
   onRenameSection,
   onDeleteSection,
   onLockSection,
+  onLookupForModal,
+  onCommitModalCount,
   onScanBarcode,
   onRegisterUnknown,
   onCountCatalogProduct,
@@ -67,7 +91,8 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
 
   const [scanInput, setScanInput] = useState('');
   const [scanQty, setScanQty] = useState<number>(1);
-  const [fastMode, setFastMode] = useState<boolean>(true);
+  const [popupMode, setPopupMode] = useState<boolean>(true);
+  const [modalLookup, setModalLookup] = useState<ScanLookupPayload | null>(null);
   const [scanningBusy, setScanningBusy] = useState<boolean>(false);
   const [lastFeedback, setLastFeedback] = useState<{
     type: 'ok' | 'warn' | 'unknown';
@@ -117,27 +142,34 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
     e.preventDefault();
     if (!scanInput.trim() || !activeSec || scanningBusy) return;
     const raw = scanInput.trim();
-    const qtyToUse = fastMode ? 1 : Math.max(0.001, Number(scanQty) || 1);
     setScanInput('');
     setScanningBusy(true);
     try {
-      const res = await onScanBarcode(raw, qtyToUse, activeSec.id);
-      if (res.ok) {
-        setLastFeedback({ type: 'ok', text: res.message });
-      } else if (res.blockedByLock) {
-        setLastFeedback({ type: 'warn', text: res.message });
-      } else if (res.notFound) {
-        setLastFeedback({
-          type: 'unknown',
-          text: res.message,
-          unknownCode: res.parsedCode || raw,
-        });
+      if (popupMode) {
+        const lookup = await onLookupForModal(raw, activeSec.id);
+        setModalLookup(lookup);
       } else {
-        setLastFeedback({ type: 'warn', text: res.message });
+        const qtyToUse = Math.max(0.001, Number(scanQty) || 1);
+        const res = await onScanBarcode(raw, qtyToUse, activeSec.id);
+        if (res.ok) {
+          setLastFeedback({ type: 'ok', text: res.message });
+        } else if (res.blockedByLock) {
+          setLastFeedback({ type: 'warn', text: res.message });
+        } else if (res.notFound) {
+          setLastFeedback({
+            type: 'unknown',
+            text: res.message,
+            unknownCode: res.parsedCode || raw,
+          });
+        } else {
+          setLastFeedback({ type: 'warn', text: res.message });
+        }
       }
     } finally {
       setScanningBusy(false);
-      setTimeout(() => scanInputRef.current?.focus(), 30);
+      if (!popupMode) {
+        setTimeout(() => scanInputRef.current?.focus(), 30);
+      }
     }
   };
 
@@ -356,20 +388,20 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
             </div>
             <button
               type="button"
-              onClick={() => setFastMode((v) => !v)}
+              onClick={() => setPopupMode((v) => !v)}
               className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold border ${
-                fastMode
-                  ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'
-                  : 'bg-slate-100 dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                popupMode
+                  ? 'bg-brand-50 dark:bg-brand-950/60 border-brand-300 dark:border-brand-700 text-brand-700 dark:text-brand-300'
+                  : 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'
               }`}
             >
-              {fastMode
+              {popupMode
                 ? isAr
-                  ? 'وضع المسح السريع (+1)'
-                  : 'Fast Scan (+1)'
+                  ? 'نافذة إدخال العدد والتثبيت'
+                  : 'Quantity & Lock Popup'
                 : isAr
-                ? 'وضع كمية مخصصة'
-                : 'Custom Qty Mode'}
+                ? 'وضع المسح السريع (+1)'
+                : 'Fast Scan (+1)'}
             </button>
           </div>
 
@@ -388,7 +420,7 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
               autoFocus
               className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-sm font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-brand-500"
             />
-            {!fastMode && (
+            {!popupMode && (
               <input
                 type="number"
                 step="any"
@@ -405,7 +437,7 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
               className="px-4 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 disabled:opacity-50 text-white text-xs font-extrabold flex items-center gap-1.5"
             >
               {scanningBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
-              <span>{isAr ? 'إضافة' : 'Add'}</span>
+              <span>{popupMode ? (isAr ? 'فحص' : 'Scan') : (isAr ? 'إضافة' : 'Add')}</span>
             </button>
           </div>
 
@@ -427,7 +459,7 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
                 <button
                   type="button"
                   onClick={() => {
-                    onRegisterUnknown(lastFeedback.unknownCode!, fastMode ? 1 : scanQty, activeSec.id);
+                    onRegisterUnknown(lastFeedback.unknownCode!, popupMode ? 1 : scanQty, activeSec.id);
                     setLastFeedback({
                       type: 'ok',
                       text: isAr
@@ -464,7 +496,7 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
             <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-700 border border-slate-200 dark:border-slate-700 rounded-xl bg-slate-50/60 dark:bg-slate-900/60">
               {manualMatches.map((p) => {
                 const rec = session.records[p.key];
-                const isLocked = Boolean(rec?.locked);
+                const isLocked = isSectionLocked(rec, activeSec.id);
                 return (
                   <div
                     key={p.key}
@@ -478,14 +510,24 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
                     </div>
                     <button
                       type="button"
-                      disabled={isLocked}
-                      onClick={() => {
-                        onCountCatalogProduct(p, 1, activeSec.id);
-                        setManualSearch('');
+                      onClick={async () => {
+                        if (popupMode) {
+                          const lookup = await onLookupForModal(
+                            p.gtin || p.barcode || p.code || p.name,
+                            activeSec.id,
+                            p.key
+                          );
+                          setModalLookup(lookup);
+                          setManualSearch('');
+                        } else if (!isLocked) {
+                          onCountCatalogProduct(p, 1, activeSec.id);
+                          setManualSearch('');
+                        }
                       }}
+                      disabled={!popupMode && isLocked}
                       className="px-2.5 py-1.5 rounded-lg bg-brand-600 hover:bg-brand-700 disabled:opacity-40 text-white font-extrabold flex-shrink-0"
                     >
-                      {isLocked ? (isAr ? 'مثبّت' : 'Locked') : '+1'}
+                      {popupMode ? (isAr ? 'إدخال العدد' : 'Count') : isLocked ? (isAr ? 'مثبّت' : 'Locked') : '+1'}
                     </button>
                   </div>
                 );
@@ -528,12 +570,13 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
               <tbody className="divide-y divide-slate-100 dark:divide-slate-700/70">
                 {sectionItems.map((it) => {
                   const secQty = activeSec ? Number(it.sectionCounts[activeSec.id]) || 0 : 0;
+                  const secLocked = activeSec ? isSectionLocked(session.records[it.key], activeSec.id) : false;
                   const otherShelvesQty = Math.round((it.countedQty - secQty) * 1000) / 1000;
                   return (
                     <tr
                       key={it.key}
                       className={
-                        it.locked
+                        secLocked
                           ? 'bg-amber-50/40 dark:bg-amber-950/10'
                           : 'hover:bg-slate-50/70 dark:hover:bg-slate-900/40'
                       }
@@ -550,7 +593,7 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
                         <div className="flex items-center justify-center gap-1">
                           <button
                             type="button"
-                            disabled={it.locked || !activeSec}
+                            disabled={secLocked || !activeSec}
                             onClick={() => activeSec && onSetItemSectionQty(it.key, activeSec.id, Math.max(0, secQty - 1))}
                             className="p-1 rounded-lg bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 disabled:opacity-40"
                           >
@@ -560,7 +603,7 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
                             type="number"
                             step="any"
                             min={0}
-                            disabled={it.locked || !activeSec}
+                            disabled={secLocked || !activeSec}
                             value={secQty}
                             onChange={(e) =>
                               activeSec && onSetItemSectionQty(it.key, activeSec.id, Math.max(0, Number(e.target.value) || 0))
@@ -569,7 +612,7 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
                           />
                           <button
                             type="button"
-                            disabled={it.locked || !activeSec}
+                            disabled={secLocked || !activeSec}
                             onClick={() => activeSec && onSetItemSectionQty(it.key, activeSec.id, secQty + 1)}
                             className="p-1 rounded-lg bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 disabled:opacity-40"
                           >
@@ -606,15 +649,15 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
                       <td className="py-2.5 px-2 text-center">
                         <button
                           type="button"
-                          onClick={() => onToggleLock(it.key)}
+                          onClick={() => activeSec && onToggleLock(it.key, activeSec.id)}
                           className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-extrabold border ${
-                            it.locked
+                            secLocked
                               ? 'bg-amber-500 text-white border-amber-500'
                               : 'bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-600'
                           }`}
                         >
-                          {it.locked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
-                          <span>{it.locked ? (isAr ? 'مثبّت' : 'Locked') : (isAr ? 'تثبيت' : 'Lock')}</span>
+                          {secLocked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+                          <span>{secLocked ? (isAr ? 'مثبّت' : 'Locked') : (isAr ? 'تثبيت' : 'Lock')}</span>
                         </button>
                       </td>
                     </tr>
@@ -625,6 +668,36 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
           </div>
         )}
       </div>
+
+      {modalLookup && (
+        <ScanQuantityModal
+          lookup={modalLookup}
+          isAr={isAr}
+          onCommit={(commitParams) => {
+            const res = onCommitModalCount({
+              productKey: modalLookup.productKey,
+              rawCode: modalLookup.rawCode,
+              parsedCode: modalLookup.parsedCode,
+              sectionId: modalLookup.sectionId,
+              mode: commitParams.mode,
+              qty: commitParams.qty,
+              lock: commitParams.lock,
+              unlockFirst: commitParams.unlockFirst,
+              customName: commitParams.customName,
+            });
+            setLastFeedback({
+              type: res.ok ? 'ok' : 'warn',
+              text: res.message,
+            });
+            setModalLookup(null);
+            setTimeout(() => scanInputRef.current?.focus(), 40);
+          }}
+          onClose={() => {
+            setModalLookup(null);
+            setTimeout(() => scanInputRef.current?.focus(), 40);
+          }}
+        />
+      )}
     </div>
   );
 };
