@@ -13,7 +13,7 @@ import {
 } from '../types';
 import { analyzeColumns } from './excelParser';
 
-export const EXPECTED_SERVER_VERSION = '3.5.0';
+export const EXPECTED_SERVER_VERSION = '3.6.0';
 export const EXPECTED_EXTENSION_VERSION = '2.7.0';
 
 const LOCAL_SYNC_ENDPOINTS = ['http://127.0.0.1:8080', 'http://localhost:8080'];
@@ -620,6 +620,173 @@ export async function lookupBarcodeInJuleb(code: string): Promise<{
     };
   }
   return res;
+}
+
+async function callLocalSyncEndpoint<T = any>(
+  pathWithQuery: string,
+  options: RequestInit = {},
+  timeoutMs = 2500
+): Promise<T | null> {
+  const orderedSync = [
+    lastDiscoveredSyncBase,
+    ...LOCAL_SYNC_ENDPOINTS.filter((u) => u !== lastDiscoveredSyncBase),
+  ];
+  for (const base of orderedSync) {
+    try {
+      const res = await fetchWithTimeout(`${base}${pathWithQuery}`, options, timeoutMs);
+      if (res.ok) {
+        const data = await res.json();
+        lastDiscoveredSyncBase = base;
+        return data as T;
+      }
+    } catch {
+      // try next
+    }
+  }
+  return null;
+}
+
+export interface StocktakeLanPingResult {
+  ok: boolean;
+  version?: string;
+  stocktakeLanBridge?: boolean;
+  lanPort?: number;
+  lanIps?: string[];
+  hasSession?: boolean;
+  sessionId?: string;
+  catalogVersion?: number;
+  stateVersion?: number;
+  eventsSeq?: number;
+}
+
+export async function fetchStocktakeLanPing(): Promise<StocktakeLanPingResult | null> {
+  return callLocalSyncEndpoint<StocktakeLanPingResult>('/api/stocktake/ping', {}, 1500);
+}
+
+export async function pushStocktakeHostSync(payload: {
+  sessionId: string;
+  roomCode: string;
+  title: string;
+  branchName: string;
+  currencyCode: string;
+  blindCount: boolean;
+  sections: Array<{ id: string; name: string; createdAt?: number; order?: number }>;
+  catalogSig: string;
+  ackSeq?: number;
+  products?: Array<{
+    k: string;
+    n: string;
+    c: string;
+    b: string;
+    g?: string;
+    e?: string[];
+    cat: string;
+    sp: number;
+    cp: number;
+    st: number;
+    u?: boolean;
+  }>;
+  records: Record<
+    string,
+    { sc: Record<string, number>; ls?: Record<string, boolean>; lk?: boolean }
+  >;
+}): Promise<{
+  ok: boolean;
+  needCatalog?: boolean;
+  catalogVersion?: number;
+  stateVersion?: number;
+  eventsSeq?: number;
+  lanPort?: number;
+  lanIps?: string[];
+} | null> {
+  return callLocalSyncEndpoint(
+    '/api/stocktake/host-sync',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    10000
+  );
+}
+
+export interface StocktakeLanEventItem {
+  seq: number;
+  type: 'COMMIT_COUNT' | 'CREATE_SECTION';
+  eventId: string;
+  createdAt: number;
+  deviceId?: string;
+  deviceName?: string;
+  productKey?: string;
+  rawCode?: string;
+  parsedCode?: string;
+  sectionId?: string;
+  mode?: 'set' | 'add';
+  qty?: number;
+  lock?: boolean;
+  unlockFirst?: boolean;
+  customName?: string;
+  name?: string;
+}
+
+export interface StocktakeLanPhoneStatus {
+  deviceId: string;
+  deviceName: string;
+  sectionId: string;
+  sectionName: string;
+  scanCount: number;
+  connectedAt: number;
+  lastSeenAt: number;
+  online: boolean;
+  revoked?: boolean;
+  transport?: 'lan_app';
+}
+
+export async function pollStocktakeLanEvents(sinceSeq: number): Promise<{
+  ok: boolean;
+  lastSeq: number;
+  events: StocktakeLanEventItem[];
+  pendingLookups: Array<{
+    requestId: string;
+    rawCode: string;
+    parsedCode: string;
+    sectionId: string;
+    createdAt: number;
+  }>;
+  phones: StocktakeLanPhoneStatus[];
+  lanPort?: number;
+  lanIps?: string[];
+} | null> {
+  return callLocalSyncEndpoint(`/api/stocktake/events?sinceSeq=${sinceSeq}`, {}, 1800);
+}
+
+export async function respondStocktakeLookup(
+  requestId: string,
+  result: Record<string, any>
+): Promise<{ ok: boolean } | null> {
+  return callLocalSyncEndpoint(
+    '/api/stocktake/lookup-respond',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestId, result }),
+    },
+    3000
+  );
+}
+
+export async function disconnectStocktakeLanPhone(
+  deviceId: string
+): Promise<{ ok: boolean } | null> {
+  return callLocalSyncEndpoint(
+    '/api/stocktake/disconnect-phone',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId }),
+    },
+    2000
+  );
 }
 
 export async function fetchLocalAnalyticsState(): Promise<{

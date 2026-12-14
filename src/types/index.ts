@@ -705,6 +705,7 @@ export interface StocktakeConnectedPhone {
   connectedAt: number;
   lastSeenAt: number;
   online: boolean;
+  transport?: 'lan_app' | 'peerjs';
 }
 
 export type StocktakePeerHostMessage =

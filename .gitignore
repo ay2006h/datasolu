@@ -12,6 +12,12 @@ dist
 dist-ssr
 *.local
 graphify-out/
+mobile_scanner_app/build/
+mobile_scanner_app/.dart_tool/
+mobile_scanner_app/.flutter-plugins*
+mobile_scanner_app/android/.gradle/
+mobile_scanner_app/android/local.properties
+mobile_scanner_app/android/app/src/main/java/io/flutter/plugins/
 
 # Editor directories and files
 .vscode/*

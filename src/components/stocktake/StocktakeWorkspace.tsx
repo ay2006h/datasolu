@@ -52,7 +52,13 @@ import {
 import { buildCatalogBarcodeIndex, matchCodeInBarcodeIndex } from '../../utils/gs1Parser';
 import { exportStocktakeToExcel } from '../../utils/stocktakeExcelExporter';
 import { generateRoomCode, StocktakePeerHost } from '../../utils/stocktakePeerSync';
-import { lookupBarcodeInJuleb } from '../../utils/localServerBridge';
+import {
+  disconnectStocktakeLanPhone,
+  lookupBarcodeInJuleb,
+  pollStocktakeLanEvents,
+  pushStocktakeHostSync,
+  respondStocktakeLookup,
+} from '../../utils/localServerBridge';
 import { parseExcelFile } from '../../utils/excelParser';
 import { playScanSound } from '../../utils/soundFeedback';
 import { StocktakeDashboard } from './StocktakeDashboard';
@@ -99,13 +105,28 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
   const [hostError, setHostError] = useState<string | undefined>(undefined);
   const [connectedPhones, setConnectedPhones] = useState<StocktakeConnectedPhone[]>([]);
 
+  // Local Wi-Fi LAN Hub State (Port 8085)
+  const [lanHubReady, setLanHubReady] = useState(false);
+  const [lanIps, setLanIps] = useState<string[]>([]);
+  const [lanPort, setLanPort] = useState<number>(8085);
+  const [lanPhones, setLanPhones] = useState<StocktakeConnectedPhone[]>([]);
+
   const hostRef = useRef<StocktakePeerHost | null>(null);
   const activeSessionRef = useRef<StocktakeSession | null>(null);
   const extensionReadyRef = useRef<boolean>(extensionReady);
+  const lastPushedCatalogSigRef = useRef<string>('');
+  const lastLanSeqRef = useRef<number>(0);
+  const processedLanEventIdsRef = useRef<Set<string>>(new Set());
+  const handledLookupIdsRef = useRef<Set<string>>(new Set());
+  const roomCodeRef = useRef<string>(roomCode);
 
   useEffect(() => {
     extensionReadyRef.current = extensionReady;
   }, [extensionReady]);
+
+  useEffect(() => {
+    roomCodeRef.current = roomCode;
+  }, [roomCode]);
 
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) || null,
@@ -762,6 +783,223 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
     hostRef.current?.broadcastSections();
   }, [activeSession?.sections, activeSession?.blindCountForPhones]);
 
+  const syncSessionToLanHub = useCallback(async (forceCatalog = false) => {
+    const s = activeSessionRef.current;
+    if (!s) return;
+    const sig = `${s.id}|${s.products.length}|${s.products[0]?.key || ''}|${s.products[s.products.length - 1]?.key || ''}`;
+    const sendCatalog = forceCatalog || lastPushedCatalogSigRef.current !== sig;
+
+    const compactRecords: Record<
+      string,
+      { sc: Record<string, number>; ls?: Record<string, boolean>; lk?: boolean }
+    > = {};
+    for (const [k, rec] of Object.entries(s.records)) {
+      compactRecords[k] = {
+        sc: rec.sectionCounts,
+        ...(rec.lockedSections ? { ls: rec.lockedSections } : {}),
+        ...(rec.locked ? { lk: true } : {}),
+      };
+    }
+
+    const res = await pushStocktakeHostSync({
+      sessionId: s.id,
+      roomCode: roomCodeRef.current,
+      title: s.title,
+      branchName: s.branchName,
+      currencyCode: s.currencyCode,
+      blindCount: Boolean(s.blindCountForPhones),
+      sections: s.sections.map((sec) => ({
+        id: sec.id,
+        name: sec.name,
+        createdAt: sec.createdAt,
+        order: sec.order,
+      })),
+      catalogSig: sig,
+      ackSeq: lastLanSeqRef.current,
+      ...(sendCatalog
+        ? {
+            products: s.products.map((p) => ({
+              k: p.key,
+              n: p.name,
+              c: p.code,
+              b: p.barcode,
+              ...(p.gtin ? { g: p.gtin } : {}),
+              ...(p.extraBarcodes?.length ? { e: p.extraBarcodes } : {}),
+              cat: p.category,
+              sp: p.salePrice,
+              cp: p.costPrice,
+              st: p.systemStock,
+              ...(p.isUnknown ? { u: true } : {}),
+            })),
+          }
+        : {}),
+      records: compactRecords,
+    });
+
+    if (!res || !res.ok) {
+      setLanHubReady(false);
+      return;
+    }
+
+    setLanHubReady(true);
+    if (Array.isArray(res.lanIps) && res.lanIps.length > 0) setLanIps(res.lanIps);
+    if (res.lanPort) setLanPort(res.lanPort);
+    if (sendCatalog) {
+      lastPushedCatalogSigRef.current = sig;
+    } else if (res.needCatalog) {
+      await syncSessionToLanHub(true);
+    }
+  }, []);
+
+  // Push session updates to Local Server LAN Hub (debounced)
+  useEffect(() => {
+    if (!activeSession || joinRoomCode) return;
+    const t = setTimeout(() => {
+      syncSessionToLanHub(false);
+    }, 250);
+    return () => clearTimeout(t);
+  }, [
+    activeSession?.id,
+    activeSession?.updatedAt,
+    activeSession?.blindCountForPhones,
+    activeSession?.sections.length,
+    activeSession?.products.length,
+    roomCode,
+    joinRoomCode,
+    syncSessionToLanHub,
+  ]);
+
+  // Poll Local Server LAN Hub for phone commits, sections, and Juleb lookup requests
+  useEffect(() => {
+    if (!activeSession?.id || joinRoomCode) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const tick = async () => {
+      if (cancelled) return;
+      const pollRes = await pollStocktakeLanEvents(lastLanSeqRef.current);
+      if (cancelled) return;
+
+      if (!pollRes || !pollRes.ok) {
+        setLanHubReady(false);
+        timer = setTimeout(tick, 2500);
+        return;
+      }
+
+      setLanHubReady(true);
+      if (Array.isArray(pollRes.lanIps) && pollRes.lanIps.length > 0) {
+        setLanIps(pollRes.lanIps);
+      }
+      if (pollRes.lanPort) setLanPort(pollRes.lanPort);
+
+      if (Array.isArray(pollRes.phones)) {
+        setLanPhones(
+          pollRes.phones.map((ph) => ({
+            peerId: ph.deviceId,
+            deviceName: ph.deviceName || 'Android Scanner',
+            sectionId: ph.sectionId || '',
+            sectionName: ph.sectionName || '',
+            scanCount: Number(ph.scanCount) || 0,
+            connectedAt: Number(ph.connectedAt) || Date.now(),
+            lastSeenAt: Number(ph.lastSeenAt) || Date.now(),
+            online: Boolean(ph.online),
+            transport: 'lan_app',
+          }))
+        );
+      }
+
+      if (Array.isArray(pollRes.events) && pollRes.events.length > 0) {
+        for (const ev of pollRes.events) {
+          lastLanSeqRef.current = Math.max(lastLanSeqRef.current, Number(ev.seq) || 0);
+          const eid = String(ev.eventId || `seq_${ev.seq}`);
+          if (processedLanEventIdsRef.current.has(eid)) continue;
+          processedLanEventIdsRef.current.add(eid);
+          if (processedLanEventIdsRef.current.size > 5000) {
+            processedLanEventIdsRef.current.clear();
+          }
+
+          const cur = activeSessionRef.current;
+          if (!cur) continue;
+
+          if (ev.type === 'CREATE_SECTION' && ev.name) {
+            const newId = ev.sectionId || `sec_${Date.now()}`;
+            const newName = ev.name.trim();
+            updateActiveSession((latest) => {
+              if (
+                latest.sections.some(
+                  (s) => s.id === newId || s.name.toLowerCase() === newName.toLowerCase()
+                )
+              ) {
+                return latest;
+              }
+              return {
+                ...latest,
+                updatedAt: Date.now(),
+                sections: [
+                  ...latest.sections,
+                  {
+                    id: newId,
+                    name: newName,
+                    createdAt: Date.now(),
+                    order: latest.sections.length + 1,
+                  },
+                ],
+              };
+            });
+          } else if (ev.type === 'COMMIT_COUNT') {
+            const sec =
+              cur.sections.find((s) => s.id === ev.sectionId) || cur.sections[0];
+            const secId = sec?.id || ev.sectionId || 'sec_1';
+            const commitOut = commitModalCount({
+              productKey: ev.productKey || undefined,
+              rawCode: ev.rawCode || ev.parsedCode || '',
+              parsedCode: ev.parsedCode || ev.rawCode || '',
+              sectionId: secId,
+              mode: ev.mode === 'add' ? 'add' : 'set',
+              qty: Number(ev.qty) || 0,
+              lock: Boolean(ev.lock),
+              unlockFirst: Boolean(ev.unlockFirst),
+              customName: ev.customName || undefined,
+              deviceName: ev.deviceName || 'Android App',
+              source: 'phone_camera',
+            });
+            playScanSound(
+              commitOut.blockedByLock
+                ? 'locked'
+                : commitOut.isUnknown
+                ? 'unknown'
+                : 'success'
+            );
+          }
+        }
+      }
+
+      if (Array.isArray(pollRes.pendingLookups)) {
+        for (const lk of pollRes.pendingLookups) {
+          if (!lk?.requestId || handledLookupIdsRef.current.has(lk.requestId)) continue;
+          handledLookupIdsRef.current.add(lk.requestId);
+          (async () => {
+            const payload = await buildLookupPayload(lk.rawCode, lk.sectionId);
+            await respondStocktakeLookup(lk.requestId, payload);
+            if (payload.found) {
+              await syncSessionToLanHub(true);
+            }
+          })();
+        }
+      }
+
+      if (!cancelled) {
+        timer = setTimeout(tick, 600);
+      }
+    };
+
+    tick();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [activeSession?.id, joinRoomCode, commitModalCount, buildLookupPayload, syncSessionToLanHub, updateActiveSession]);
+
   const handleStartNewSessionFromJuleb = () => {
     if (!liveSnapshot || !liveSnapshot.products?.length) {
       onTriggerSync();
@@ -848,7 +1086,15 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
     }
   };
 
-  const onlinePhonesCount = connectedPhones.filter((p) => p.online).length;
+  const allConnectedPhones = useMemo(() => {
+    const peerMarked = connectedPhones.map((p) => ({
+      ...p,
+      transport: p.transport || ('peerjs' as const),
+    }));
+    return [...lanPhones, ...peerMarked];
+  }, [lanPhones, connectedPhones]);
+
+  const onlinePhonesCount = allConnectedPhones.filter((p) => p.online).length;
 
   if (joinRoomCode) {
     return <MobileScannerView roomCode={joinRoomCode} isAr={isAr} />;
@@ -1153,15 +1399,27 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
           roomCode={roomCode}
           hostReady={hostReady}
           hostError={hostError}
+          lanHubReady={lanHubReady}
+          lanIps={lanIps}
+          lanPort={lanPort}
           blindCount={activeSession.blindCountForPhones}
-          connectedPhones={connectedPhones}
+          connectedPhones={allConnectedPhones}
           scanLogs={activeSession.scanLogs}
           isAr={isAr}
           onToggleBlindCount={() =>
             updateActiveSession((s) => ({ ...s, blindCountForPhones: !s.blindCountForPhones }))
           }
-          onDisconnectPhone={(pid) => hostRef.current?.disconnectPhone(pid)}
+          onDisconnectPhone={async (pid) => {
+            const isLan = lanPhones.some((lp) => lp.peerId === pid);
+            if (isLan) {
+              await disconnectStocktakeLanPhone(pid);
+              setLanPhones((prev) => prev.filter((lp) => lp.peerId !== pid));
+            } else {
+              hostRef.current?.disconnectPhone(pid);
+            }
+          }}
           onRestartHost={() => startHost(roomCode)}
+          onRetryLanHub={() => syncSessionToLanHub(true)}
         />
       )}
 
