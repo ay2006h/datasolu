@@ -1,6 +1,6 @@
 export type Language = 'ar' | 'en';
 export type Theme = 'light' | 'dark';
-export type AppMode = 'home' | 'sales' | 'inventory' | 'stocks' | 'guide';
+export type AppMode = 'home' | 'stocktake' | 'inventory' | 'sales' | 'guide';
 
 export interface SalesColumnMapping {
   revenueCol: string;
@@ -260,6 +260,8 @@ export interface JulebProductSnapshot {
   name: string;
   code?: string;
   barcode?: string;
+  gtin?: string;
+  extraBarcodes?: string[];
   category?: string;
   salePrice: number;
   costPrice: number;
@@ -537,243 +539,232 @@ export interface UnifiedServerUpdateInfo {
 }
 
 // ============================================================================
-// STOCK MARKET & PORTFOLIO INTELLIGENCE TYPES
+// PHARMACY STOCKTAKING (الجرد الصيدلي الذكي) TYPES
 // ============================================================================
 
-export type MarketRegion = 'saudi' | 'egypt' | 'us' | 'uae' | 'custom';
-
-export type AnalyticalSignal =
-  | 'strong_accumulation' // منطقة تجميع فني ومالي قوية (للاسترشاد)
-  | 'positive_momentum'   // زخم إيجابي / قرب دعم
-  | 'neutral_watch'       // منطقة محايدة / مراقبة
-  | 'take_profit_zone'    // منطقة تشبع شرائي / جني أرباح محتمل
-  | 'caution_risk';       // منطقة حذر / تقييم مرتفع
-
-export type SitePickCategory =
-  | 'growth'      // أسهم النمو القوي
-  | 'value'       // أسهم القيمة العادلة المغرية
-  | 'dividend'    // أسهم العوائد والتوزيعات
-  | 'momentum'    // أسهم الزخم الفني الإيجابي
-  | 'none';
-
-export type PersonalStance =
-  | 'very_bullish' // إيجابي جداً (متفائل بقوة)
-  | 'bullish'      // متفائل بحذر
-  | 'neutral'      // محايد / تحت المراقبة
-  | 'bearish';     // سلبي / انتظار تصحيح
-
-export interface StockHistoricalDay {
-  date: string;        // YYYY-MM-DD
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-  volume: number;
-  change: number;
-  changePercent: number;
-}
-
-export interface StockItem {
+export interface StocktakeSection {
   id: string;
-  symbol: string;
-  nameAr: string;
-  nameEn: string;
-  market: MarketRegion;
-  currency: string;
-  sectorAr: string;
-  sectorEn: string;
-  currentPrice: number;
-  previousClose: number;
-  changePercent: number;
-  high52W: number;
-  low52W: number;
-  // Technical metrics
-  rsi14: number;
-  ma50: number;
-  ma200: number;
-  support1: number;
-  support2: number;
-  resistance1: number;
-  resistance2: number;
-  volumeTrend: 'high' | 'normal' | 'low';
-  // Fundamental metrics
-  peRatio: number;
-  pbRatio: number;
-  roePercent: number;
-  dividendYieldPercent: number;
-  estimatedFairValue: number;
-  // Site Featured Pick & Analytical Evaluation (Guidance only)
-  isSiteFavorite: boolean;
-  sitePickCategory: SitePickCategory;
-  siteAnalyticalScore: number; // 0 to 100
-  analyticalSignal: AnalyticalSignal;
-  siteRationaleAr: string;
-  siteRationaleEn: string;
-  // Historical recent prices & dates for chart + full previous days OHLCV table
-  priceHistory: number[];
-  priceDates?: string[];
-  historicalDays?: StockHistoricalDay[];
-  lastUpdatedAt?: string;
-  // User customization
-  isWatchlisted?: boolean;
+  name: string;
+  createdAt: number;
+  order: number;
 }
 
-export interface StockTransaction {
+export interface StocktakeCatalogProduct {
+  /** Stable key: "p_<id>" for Juleb/Excel products, "u_<code_or_id>" for unknown scanned items */
+  key: string;
+  productId?: number;
+  name: string;
+  code: string;
+  barcode: string;
+  gtin?: string;
+  extraBarcodes?: string[];
+  category: string;
+  salePrice: number;
+  costPrice: number;
+  systemStock: number;
+  isUnknown?: boolean;
+}
+
+export interface StocktakeItemRecord {
+  /** Map of sectionId -> counted quantity in that shelf/section */
+  sectionCounts: Record<string, number>;
+  /** True when user explicitly counted/edited/confirmed the item (even if counted qty is 0) */
+  explicitlyCounted: boolean;
+  /** True when locked/confirmed against further edits or scans */
+  locked: boolean;
+  lockedAt?: number;
+  lastCountedAt?: number;
+  lastDevice?: string;
+  note?: string;
+}
+
+export interface StocktakeScanEvent {
   id: string;
-  stockId: string;
-  symbol: string;
-  stockNameAr: string;
-  stockNameEn: string;
-  market: MarketRegion;
-  currency: string;
-  type: 'buy' | 'sell';
-  quantity: number;
-  price: number;
-  commission: number;
-  totalAmount: number; // For buy: qty*price + commission; For sell: qty*price - commission
-  realizedPnL?: number; // Populated on sell transactions
-  date: string;
-  strategyTag: string;
-  notes: string;
+  timestamp: number;
+  sectionId: string;
+  sectionName: string;
+  productKey: string;
+  productName: string;
+  rawCode: string;
+  parsedCode: string;
+  qtyDelta: number;
+  deviceName: string;
+  source: 'pc_scanner' | 'pc_manual' | 'phone_camera' | 'phone_manual';
+  status: 'counted' | 'locked_blocked' | 'unknown_added';
 }
 
-export interface PortfolioHolding {
-  stockId: string;
-  symbol: string;
-  nameAr: string;
-  nameEn: string;
-  market: MarketRegion;
-  currency: string;
-  sectorAr: string;
-  sectorEn: string;
-  quantity: number;
-  avgCostPrice: number;
-  totalCost: number;
-  currentPrice: number;
-  marketValue: number;
-  unrealizedPnL: number;
-  unrealizedPnLPercent: number;
-  weightPercent: number;
-  stopLossPrice?: number;
-  targetPrice?: number;
-  // Converted to portfolio's unified currency
-  marketValueUnified?: number;
-  totalCostUnified?: number;
-  unrealizedPnLUnified?: number;
-  buyPricesList?: { price: number; quantity: number; date: string }[];
-}
-
-export type PurchasedDecisionType =
-  | 'accumulate_support'   // تعزيز / تعديل متوسط التكلفة قرب الدعم
-  | 'hold_trail_stop'      // احتفاظ مع رفع وقف الخسارة المتحرك لحجز الأرباح
-  | 'partial_profit'       // جني أرباح جزئي مقترح (30% - 50%) عند المقاومة / التشبع
-  | 'hold_watch_bounce'    // احتفاظ ومراقبة ارتداد السعر أعلى الدعم
-  | 'capital_protection';  // حذر / تفعيل وقف حماية رأس المال
-
-export interface PurchasedStockRecommendation {
-  stockId: string;
-  symbol: string;
-  nameAr: string;
-  nameEn: string;
-  currency: string;
-  quantity: number;
-  savedBuyPrices: { price: number; quantity: number; date: string }[];
-  avgBuyPrice: number;
-  currentPrice: number;
-  pnlAmount: number;
-  pnlPercent: number;
-  decisionType: PurchasedDecisionType;
-  decisionTitleAr: string;
-  decisionTitleEn: string;
-  rationaleAr: string;
-  rationaleEn: string;
-  indicatorSignals: {
-    rsiStatusAr: string;
-    rsiStatusEn: string;
-    trendStatusAr: string;
-    trendStatusEn: string;
-    fairValueStatusAr: string;
-    fairValueStatusEn: string;
-  };
-  suggestedLevels: {
-    breakEvenPrice: number;
-    suggestedStopLoss: number;
-    nextTargetPrice: number;
-    accumulateZonePrice: number;
-  };
-}
-
-export interface StockTradePlan {
+export interface StocktakeSession {
   id: string;
-  stockId: string;
-  symbol: string;
-  stockNameAr: string;
-  stockNameEn: string;
-  currency: string;
   title: string;
-  timeframe: 'intraday' | 'short_term' | 'swing' | 'long_term';
-  entryPrice: number;
-  stopLossPrice: number;
-  target1Price: number;
-  target2Price: number;
-  target3Price?: number;
-  plannedCapital: number;
-  riskPercentOfCapital: number;
-  recommendedShares: number;
-  riskRewardRatio: number;
-  bullScenario: string; // السيناريو الإيجابي
-  baseScenario: string; // السيناريو الأساسي
-  bearScenario: string; // السيناريو السلبي وخطة الطوارئ
-  status: 'watching' | 'active' | 'target_hit' | 'stopped_out' | 'cancelled';
-  createdAt: string;
+  branchName: string;
+  sourceSystem: 'juleb' | 'estock' | 'excel';
+  currencyCode: string;
+  createdAt: number;
+  updatedAt: number;
+  archivedAt?: number | null;
+  blindCountForPhones: boolean;
+  sections: StocktakeSection[];
+  activeSectionId: string;
+  products: StocktakeCatalogProduct[];
+  records: Record<string, StocktakeItemRecord>;
+  scanLogs: StocktakeScanEvent[];
 }
 
-export interface PersonalStockOpinion {
-  id: string;
-  stockId: string;
-  symbol: string;
-  stockNameAr: string;
-  stockNameEn: string;
-  stance: PersonalStance;
-  personalTargetPrice: number;
-  personalSupportNote: string;
-  convictionLevel: number; // 1 to 5 stars
-  thesisNotes: string;
-  tags: string[];
-  updatedAt: string;
+export type StocktakeStatus =
+  | 'exact'
+  | 'surplus'
+  | 'shortage'
+  | 'uncounted'
+  | 'zero_ignored';
+
+export interface StocktakeComputedItem {
+  key: string;
+  productId?: number;
+  name: string;
+  code: string;
+  barcode: string;
+  gtin?: string;
+  extraBarcodes?: string[];
+  category: string;
+  salePrice: number;
+  costPrice: number;
+  systemStock: number;
+  countedQty: number;
+  diffQty: number;
+  systemCostValue: number;
+  systemSaleValue: number;
+  countedCostValue: number;
+  countedSaleValue: number;
+  diffCostValue: number;
+  diffSaleValue: number;
+  status: StocktakeStatus;
+  hasBeenCounted: boolean;
+  locked: boolean;
+  isUnknown: boolean;
+  sectionCounts: Record<string, number>;
+  sectionSummaryText: string;
+  lastCountedAt?: number;
+  lastDevice?: string;
 }
 
-export interface StockDividend {
-  id: string;
-  stockId: string;
-  symbol: string;
-  stockNameAr: string;
-  stockNameEn: string;
-  currency: string;
-  amountPerShare: number;
-  sharesCount: number;
-  totalAmount: number;
-  date: string;
-  addedToCash: boolean;
-  notes: string;
+export interface StocktakeSectionStats {
+  sectionId: string;
+  sectionName: string;
+  itemsCount: number;
+  lockedItemsCount: number;
+  totalUnits: number;
+  countedCostValue: number;
+  countedSaleValue: number;
 }
 
-export interface StockAlertItem {
-  id: string;
-  stockId: string;
-  symbol: string;
-  nameAr: string;
-  nameEn: string;
-  currency: string;
-  currentPrice: number;
-  triggerLevel: number;
-  alertType: 'target_hit' | 'stop_warning' | 'rsi_oversold' | 'rsi_overbought';
-  severity: 'emerald' | 'rose' | 'amber' | 'indigo';
-  titleAr: string;
-  titleEn: string;
-  descriptionAr: string;
-  descriptionEn: string;
+export interface StocktakeSummary {
+  totalCatalogCount: number;
+  /** Items with systemStock !== 0 OR already counted (excludes zero_ignored) */
+  totalRequiredCount: number;
+  zeroIgnoredCount: number;
+  negativeStockCount: number;
+  countedCount: number;
+  uncountedCount: number;
+  lockedCount: number;
+  exactCount: number;
+  surplusCount: number;
+  shortageCount: number;
+  unknownCount: number;
+  completionPercent: number;
+
+  /** Financial values across required + counted items */
+  totalSystemCost: number;
+  totalSystemSale: number;
+  totalCountedCost: number;
+  totalCountedSale: number;
+
+  /** Variance totals across counted items (positive magnitudes for surplus & shortage) */
+  surplusUnits: number;
+  surplusCostValue: number;
+  surplusSaleValue: number;
+  shortageUnits: number;
+  shortageCostValue: number;
+  shortageSaleValue: number;
+  netDiffCostValue: number;
+  netDiffSaleValue: number;
+
+  sectionStats: StocktakeSectionStats[];
+  topShortages: StocktakeComputedItem[];
+  topSurpluses: StocktakeComputedItem[];
 }
+
+export interface StocktakeConnectedPhone {
+  peerId: string;
+  deviceName: string;
+  sectionId: string;
+  sectionName: string;
+  scanCount: number;
+  connectedAt: number;
+  lastSeenAt: number;
+  online: boolean;
+}
+
+export type StocktakePeerHostMessage =
+  | {
+      type: 'HOST_WELCOME';
+      sessionTitle: string;
+      branchName: string;
+      blindCount: boolean;
+      sections: StocktakeSection[];
+      currencyCode: string;
+    }
+  | {
+      type: 'SECTIONS_SYNC';
+      sections: StocktakeSection[];
+      blindCount: boolean;
+    }
+  | {
+      type: 'SCAN_ACK';
+      requestId: string;
+      ok: boolean;
+      blockedByLock?: boolean;
+      isUnknown?: boolean;
+      notFound?: boolean;
+      productName: string;
+      parsedCode: string;
+      sectionId: string;
+      sectionName: string;
+      sectionQty: number;
+      totalCountedQty: number;
+      systemStock?: number;
+      diffQty?: number;
+      locked?: boolean;
+      message: string;
+    };
+
+export type StocktakePeerClientMessage =
+  | {
+      type: 'CLIENT_HELLO';
+      deviceName: string;
+      sectionId: string;
+    }
+  | {
+      type: 'CLIENT_SCAN';
+      requestId: string;
+      rawCode: string;
+      qty: number;
+      sectionId: string;
+      deviceName: string;
+    }
+  | {
+      type: 'CLIENT_CREATE_SECTION';
+      requestId: string;
+      name: string;
+      deviceName: string;
+    }
+  | {
+      type: 'CLIENT_UNDO_SCAN';
+      requestId: string;
+      parsedCode: string;
+      qty: number;
+      sectionId: string;
+      deviceName: string;
+    };
 
 
 

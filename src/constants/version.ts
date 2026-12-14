@@ -1,6 +1,6 @@
-export const APP_VERSION = 'v3.3.2';
-export const APP_VERSION_NUMBER = '3.3.2';
-export const APP_LAST_UPDATED = '2026-12-10';
+export const APP_VERSION = 'v4.0.0';
+export const APP_VERSION_NUMBER = '4.0.0';
+export const APP_LAST_UPDATED = '2026-12-14';
 
 export interface VersionChangelogItem {
   version: string;
@@ -12,6 +12,26 @@ export interface VersionChangelogItem {
 }
 
 export const VERSION_CHANGELOG: VersionChangelogItem[] = [
+  {
+    version: 'v4.0.0',
+    date: '2026-12-14',
+    titleAr: 'إطلاق PharPlus لأدوات الصيدلي والصيدلية + نظام الجرد الذكي بالأرفف و GS1 وربط الهواتف',
+    titleEn: 'PharPlus Pharmacy Toolkit Rebrand + Smart Shelf Stocktaking (GS1 & Multi-Phone)',
+    highlightsAr: [
+      'إعادة إطلاق المنصة باسم PharPlus لتكون مخصصة بالكامل لأدوات الصيدلي والصيدلية وإزالة قسم الأسهم والبورصة.',
+      'إضافة قسم «جرد الصيدلية الذكي» المتكامل مع جوليب: الجرد بالأرفف والأقسام، تثبيت الأصناف المعدودة، وحساب الزيادة والنقص بالشراء والبيع.',
+      'استبعاد الأصناف ذات الرصيد 0 تلقائياً من غير المعدود، مع احتسابها كزيادة إذا تم مسحها فعلياً، وإظهار الرصيد السالب لمراجعته.',
+      'قراءة باركود GS1 (استخراج GTIN) مع تصحيح لغة لوحة المفاتيح العربية، ودعم سكانر الباركود أو ربط أكثر من هاتف في نفس الوقت عبر QR Code، مع تصدير Excel متعدد الأوراق.',
+      'تحديث إضافة جوليب (v2.7.0) لسحب كافة حقول GTIN والباركودات الإضافية والأصناف ذات الرصيد السالب مع بحث لحظي في كامل كتالوج جوليب.',
+    ],
+    highlightsEn: [
+      'Rebranded to PharPlus dedicated to pharmacist & pharmacy tools; removed stock market module.',
+      'Added Smart Pharmacy Stocktaking module synced with Juleb: shelf/section counting, item locking, and dual Cost/Sale variance tracking.',
+      'Automatically excludes 0-balance SKUs from uncounted items while logging scanned 0-balance items as surplus and retaining negative balances.',
+      'Full GS1 GTIN extraction with Arabic keyboard auto-fix, USB/BT scanner support, concurrent multi-phone WebRTC camera scanning, sortable paginated tables, and 6-sheet Excel export.',
+      'Updated Juleb Extension to v2.7.0 to extract GTIN/extra barcodes, negative stock SKUs, and live catalog lookup.',
+    ],
+  },
   {
     version: 'v3.3.2',
     date: '2026-12-10',

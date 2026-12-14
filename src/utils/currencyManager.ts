@@ -116,6 +116,16 @@ export function getCurrencySymbol(code: string, isAr: boolean): string {
   return isAr ? info.symbolAr : info.symbolEn;
 }
 
+export function formatCurrency(value: number, code: string, lang: 'ar' | 'en' = 'ar'): string {
+  const num = Number(value) || 0;
+  const formatted = num.toLocaleString(lang === 'ar' ? 'ar-EG' : 'en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  const sym = getCurrencySymbol(code, lang === 'ar');
+  return `${formatted} ${sym}`;
+}
+
 export function getStoredFxRates(): StoredFxRates {
   try {
     const raw = localStorage.getItem(FX_STORAGE_KEY);
@@ -233,7 +243,7 @@ export function getExchangeRate(
  * has its own independent currency choice.
  */
 export function getSectionCurrency(
-  section: 'sales' | 'inventory' | 'stocks',
+  section: 'sales' | 'inventory' | 'stocktake',
   defaultCurrency: SupportedCurrency = 'SAR'
 ): SupportedCurrency {
   try {
@@ -248,7 +258,7 @@ export function getSectionCurrency(
 }
 
 export function setSectionCurrency(
-  section: 'sales' | 'inventory' | 'stocks',
+  section: 'sales' | 'inventory' | 'stocktake',
   currency: SupportedCurrency
 ): void {
   try {

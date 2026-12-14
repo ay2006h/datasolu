@@ -329,8 +329,8 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
               </h1>
               <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
                 {isAr
-                  ? 'اربط الصيدلية مع DataSolu سواء عبر جوليب السحابي أو برنامج E-Stock (SQL Server) على جهاز الصيدلية.'
-                  : 'Connect Juleb POS or E-Stock Pharmacy Desktop (SQL Server) seamlessly to DataSolu.'}
+                  ? 'اربط الصيدلية مع PharPlus سواء عبر جوليب السحابي أو برنامج E-Stock (SQL Server) على جهاز الصيدلية.'
+                  : 'Connect Juleb POS or E-Stock Pharmacy Desktop (SQL Server) seamlessly to PharPlus.'}
               </p>
             </div>
           </div>
@@ -383,8 +383,8 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
               {serverStatus.syncOnline
                 ? serverStatus.analyticsBridge
                   ? isAr
-                    ? 'جسر DataSolu مفعّل'
-                    : 'DataSolu bridge active'
+                    ? 'جسر PharPlus مفعّل'
+                    : 'PharPlus bridge active'
                   : isAr
                   ? 'يرجى تحديث السيرفر'
                   : 'Update server'
@@ -592,13 +592,13 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
             </div>
             <h3 className="text-base font-black text-slate-900 dark:text-white">
               {isAr
-                ? 'السيرفر الموحّد (المزامنة + الطباعة + DataSolu)'
-                : 'Unified Server (Sync + Print + DataSolu)'}
+                ? 'السيرفر الموحّد (المزامنة + الطباعة + PharPlus)'
+                : 'Unified Server (Sync + Print + PharPlus)'}
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
               {isAr
-                ? 'ملف واحد يخدم برنامج الحسابات (deposit) وموقع الملصقات (label) وDataSolu على المنافذ 8080 و 9123 مع تشغيل تلقائي.'
-                : 'Unified launcher connecting deposit, label printer, and DataSolu on ports 8080 & 9123.'}
+                ? 'ملف واحد يخدم برنامج الحسابات (deposit) وموقع الملصقات (label) ومنصة PharPlus على المنافذ 8080 و 9123 مع تشغيل تلقائي.'
+                : 'Unified launcher connecting deposit, label printer, and PharPlus on ports 8080 & 9123.'}
             </p>
           </div>
 
@@ -625,13 +625,13 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
             </div>
             <h3 className="text-base font-black text-slate-900 dark:text-white">
               {isAr
-                ? 'إضافة كروم (جوليب × DataSolu)'
-                : 'Chrome Extension (Juleb × DataSolu)'}
+                ? 'إضافة كروم (جوليب × PharPlus)'
+                : 'Chrome Extension (Juleb × PharPlus)'}
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
               {isAr
-                ? 'تسحب المبيعات والمخزون وحركة الأصناف وتصلح قراءة الباركود باللغة العربية لمستخدمي جوليب.'
-                : 'Extracts branch data from Juleb and fixes Arabic keyboard barcode scans.'}
+                ? 'تسحب المبيعات والمخزون وحقول GTIN للجرد مع البحث اللحظي وتصلح قراءة الباركود باللغة العربية لمستخدمي جوليب.'
+                : 'Extracts branch data, GTIN/extra barcodes for stocktaking, and fixes Arabic keyboard barcode scans.'}
             </p>
           </div>
 
@@ -861,8 +861,8 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
                       ? 'جاري استعادة النسخة الاحتياطية واستخراج البيانات...'
                       : 'Restoring .bak & extracting branch data...'
                     : isAr
-                    ? 'استعادة النسخة الاحتياطية ومزامنة DataSolu الآن'
-                    : 'Restore .bak Backup & Sync DataSolu Now'}
+                    ? 'استعادة النسخة الاحتياطية ومزامنة PharPlus الآن'
+                    : 'Restore .bak Backup & Sync PharPlus Now'}
                 </span>
               </button>
             </div>
@@ -1122,8 +1122,8 @@ export const ServerGuidePage: React.FC<ServerGuidePageProps> = ({
           <li>
             <strong>{isAr ? 'التحميل التلقائي بمجرد فتح الموقع:' : 'Automatic Branch Sync on Open:'}</strong>{' '}
             {isAr
-              ? 'بمجرد فتح DataSolu يتم سحب بيانات المخزون والأسعار والهوامش والمبيعات والكاشير وحركة الأصناف من جوليب أو E-Stock تلقائياً دون أي رفع يدوي.'
-              : 'Opening DataSolu automatically loads live inventory, pricing margins, sales, cashiers, and SKU movement from Juleb or E-Stock.'}
+              ? 'بمجرد فتح PharPlus يتم سحب بيانات المخزون والجرد والأسعار والهوامش والمبيعات والكاشير وحركة الأصناف من جوليب أو E-Stock تلقائياً دون أي رفع يدوي.'
+              : 'Opening PharPlus automatically loads live inventory, stocktake catalog, pricing margins, sales, cashiers, and SKU movement from Juleb or E-Stock.'}
           </li>
           <li>
             <strong>{isAr ? 'تحليل الأسعار وكارت الصنف:' : 'Pricing Audit & Movement Cards:'}</strong>{' '}

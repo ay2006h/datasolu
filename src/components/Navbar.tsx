@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
 import {
-  BarChart3,
   Sun,
   Moon,
   FileDown,
@@ -8,7 +7,8 @@ import {
   TrendingUp,
   Package,
   LayoutGrid,
-  CandlestickChart,
+  ClipboardCheck,
+  Pill,
   X,
   CheckCircle2,
   Server,
@@ -31,12 +31,12 @@ interface NavbarProps {
   branchName?: string;
 }
 
-/** Workspaces registry — add a new analytics type here and it appears in desktop + mobile nav. */
+/** Workspaces registry — add a new pharmacy tool here and it appears in desktop + mobile nav. */
 const useWorkspaces = (isAr: boolean) => [
   { mode: 'home' as AppMode, tab: '', label: isAr ? 'الرئيسية' : 'Home', short: isAr ? 'الرئيسية' : 'Home', Icon: LayoutGrid },
-  { mode: 'sales' as AppMode, tab: 'dashboard', label: isAr ? 'المبيعات' : 'Sales', short: isAr ? 'المبيعات' : 'Sales', Icon: TrendingUp },
+  { mode: 'stocktake' as AppMode, tab: 'stocktake_dashboard', label: isAr ? 'الجرد' : 'Stocktake', short: isAr ? 'الجرد' : 'Stocktake', Icon: ClipboardCheck },
   { mode: 'inventory' as AppMode, tab: 'inventory_main', label: isAr ? 'المخزون' : 'Inventory', short: isAr ? 'المخزون' : 'Inventory', Icon: Package },
-  { mode: 'stocks' as AppMode, tab: 'stocks_overview', label: isAr ? 'الأسهم' : 'Stocks', short: isAr ? 'الأسهم' : 'Stocks', Icon: CandlestickChart },
+  { mode: 'sales' as AppMode, tab: 'dashboard', label: isAr ? 'المبيعات' : 'Sales', short: isAr ? 'المبيعات' : 'Sales', Icon: TrendingUp },
   { mode: 'guide' as AppMode, tab: '', label: isAr ? 'دليل السيرفر' : 'Setup Guide', short: isAr ? 'السيرفر' : 'Guide', Icon: Server },
 ];
 
@@ -80,18 +80,17 @@ export const Navbar: React.FC<NavbarProps> = ({
     { id: 'table', label: t.nav.dataViewer },
   ];
 
-  const stocksNavItems = [
-    { id: 'stocks_overview', label: isAr ? 'استكشاف الأسهم' : 'Explorer' },
-    { id: 'stocks_portfolio', label: isAr ? 'المحفظة' : 'Portfolio' },
-    { id: 'stocks_purchased', label: isAr ? 'قرارات الأسهم المشتراة' : 'Holdings Decisions' },
-    { id: 'stocks_plans', label: isAr ? 'الخطط والسيناريوهات' : 'Trade Plans' },
-    { id: 'stocks_opinions', label: isAr ? 'الرأي الشخصي' : 'Opinions' },
+  const stocktakeNavItems = [
+    { id: 'stocktake_dashboard', label: isAr ? 'لوحة معلومات الجرد' : 'Stocktake Dashboard' },
+    { id: 'stocktake_count', label: isAr ? 'الجرد والأقسام' : 'Sections & Scan' },
+    { id: 'stocktake_items', label: isAr ? 'جدول الأصناف والفروقات' : 'Items & Variances' },
+    { id: 'stocktake_phones', label: isAr ? 'ربط الهواتف والسكانر' : 'Phones & Scanner' },
   ];
 
   const navItems =
-    appMode === 'inventory' ? inventoryNavItems : appMode === 'stocks' ? stocksNavItems : salesNavItems;
+    appMode === 'inventory' ? inventoryNavItems : appMode === 'stocktake' ? stocktakeNavItems : salesNavItems;
 
-  const showSubNav = appMode !== 'home' && appMode !== 'guide' && (hasData || appMode === 'stocks');
+  const showSubNav = appMode !== 'home' && appMode !== 'guide' && (hasData || appMode === 'stocktake');
 
   const iconBtn =
     'p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-colors';
@@ -109,10 +108,10 @@ export const Navbar: React.FC<NavbarProps> = ({
                 title={isAr ? 'الرئيسية' : 'Home'}
               >
                 <div className="w-9 h-9 rounded-xl bg-brand-600 flex items-center justify-center text-white shadow-md shadow-brand-500/20 group-hover:scale-105 transition-transform">
-                  <BarChart3 className="w-5 h-5" />
+                  <Pill className="w-5 h-5" />
                 </div>
                 <span className="font-extrabold text-lg tracking-tight text-slate-900 dark:text-white font-cairo">
-                  DataSolu
+                  PharPlus
                 </span>
               </button>
 
@@ -155,21 +154,21 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <span>
                   {serverStatus?.syncOnline || serverStatus?.estockBridge
                     ? branchName
-                      ? `${branchName} (${serverStatus?.estockBridge && serverStatus.serverId === 'estock-datasolu-bridge' ? 'E-Stock' : `v${serverStatus.runningVersion || '3.4.0'}`})`
+                      ? `${branchName} (${serverStatus?.estockBridge && serverStatus.serverId === 'estock-datasolu-bridge' ? 'E-Stock' : `v${serverStatus.runningVersion || '3.5.0'}`})`
                       : serverStatus?.estockBridge && !serverStatus?.syncOnline
                       ? isAr
                         ? 'جسر E-Stock متصل'
                         : 'E-Stock Bridge Online'
                       : isAr
-                      ? `متصل v${serverStatus.runningVersion || '3.4.0'}`
-                      : `Online v${serverStatus.runningVersion || '3.4.0'}`
+                      ? `متصل v${serverStatus.runningVersion || '3.5.0'}`
+                      : `Online v${serverStatus.runningVersion || '3.5.0'}`
                     : isAr
                     ? 'السيرفر مغلق (التعليمات)'
                     : 'Server Offline'}
                 </span>
               </button>
 
-              {appMode !== 'home' && appMode !== 'stocks' && appMode !== 'guide' && hasData && (
+              {appMode !== 'home' && appMode !== 'stocktake' && appMode !== 'guide' && hasData && (
                 <button
                   onClick={onUploadClick}
                   className="hidden lg:flex items-center gap-1.5 text-xs font-bold px-3 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors"
@@ -180,7 +179,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 </button>
               )}
 
-              {appMode !== 'home' && appMode !== 'guide' && (hasData || appMode === 'stocks') && (
+              {appMode !== 'home' && appMode !== 'guide' && appMode !== 'stocktake' && hasData && (
                 <button
                   onClick={onExportPdf}
                   className="flex items-center gap-1.5 text-xs font-bold px-3 py-2 rounded-lg bg-brand-600 hover:bg-brand-700 text-white shadow-sm transition-all"

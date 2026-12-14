@@ -1,26 +1,34 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
         xmlns:xhtml="http://www.w3.org/1999/xhtml">
-  <!-- الصفحة الرئيسية لمنصة DataSolu -->
+  <!-- الصفحة الرئيسية لمنصة PharPlus -->
   <url>
     <loc>https://data.ahesolu.com/</loc>
-    <lastmod>2026-11-04</lastmod>
+    <lastmod>2026-12-14</lastmod>
     <changefreq>weekly</changefreq>
     <priority>1.0</priority>
   </url>
 
-  <!-- قسم تحليل المبيعات والأداء المالي ونقاط القوة والضعف -->
+  <!-- قسم جرد الصيدلية الذكي -->
   <url>
-    <loc>https://data.ahesolu.com/?mode=sales</loc>
-    <lastmod>2026-11-04</lastmod>
+    <loc>https://data.ahesolu.com/?mode=stocktake</loc>
+    <lastmod>2026-12-14</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.95</priority>
+  </url>
+
+  <!-- قسم تحليل المخزون والأصناف والرواكد -->
+  <url>
+    <loc>https://data.ahesolu.com/?mode=inventory</loc>
+    <lastmod>2026-12-14</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.9</priority>
   </url>
 
-  <!-- قسم تحليل المخزون والأصناف الأكثر مبيعاً والأصناف الكينج -->
+  <!-- قسم تحليل المبيعات والكاشير -->
   <url>
-    <loc>https://data.ahesolu.com/?mode=inventory</loc>
-    <lastmod>2026-11-04</lastmod>
+    <loc>https://data.ahesolu.com/?mode=sales</loc>
+    <lastmod>2026-12-14</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.9</priority>
   </url>

@@ -13,7 +13,8 @@ import { ProductInventoryAnalysis } from './components/ProductInventoryAnalysis'
 import { SalesMappingAndSwot } from './components/SalesMappingAndSwot';
 import { SalesTargetAndComparisonPanel } from './components/SalesTargetAndComparisonPanel';
 import { SalesBranchPerformancePanel } from './components/SalesBranchPerformancePanel';
-import { StockMarketAnalysis } from './components/StockMarketAnalysis';
+import { StocktakeWorkspace } from './components/stocktake/StocktakeWorkspace';
+import { MobileScannerView } from './components/stocktake/MobileScannerView';
 import { ServerGuidePage } from './components/ServerGuidePage';
 import { DeadStockAnalysisPage } from './components/DeadStockAnalysisPage';
 import { PriceAndMarginAnalysisPage } from './components/PriceAndMarginAnalysisPage';
@@ -61,10 +62,10 @@ import {
   Rocket,
   Settings2,
   FileSpreadsheet,
-  CandlestickChart,
-  ShieldAlert,
-  Wallet,
-  Compass,
+  ClipboardCheck,
+  Barcode,
+  Smartphone,
+  Layers,
   Lock,
   Trash2,
   RefreshCw,
@@ -77,16 +78,24 @@ export const App: React.FC = () => {
   const { language, t, dir } = useI18n();
   const isAr = language === 'ar';
 
-  // Main Application Mode: 'home' (Landing chooser) | 'sales' | 'inventory' | 'stocks'
-  // Reads ?mode=sales or ?mode=inventory or ?mode=stocks from URL for Googlebot & deep-linking
+  const joinRoomCode = useMemo(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    const j = params.get('join');
+    return j && j.trim() ? j.trim() : null;
+  }, []);
+
+  // Main Application Mode: 'home' | 'stocktake' | 'inventory' | 'sales' | 'guide'
   const [appMode, setAppMode] = useState<AppMode>(() => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const modeParam = params.get('mode');
+      const joinParam = params.get('join');
+      if (joinParam) return 'stocktake';
       if (
         modeParam === 'sales' ||
         modeParam === 'inventory' ||
-        modeParam === 'stocks' ||
+        modeParam === 'stocktake' ||
         modeParam === 'guide'
       ) {
         return modeParam;
@@ -120,48 +129,48 @@ export const App: React.FC = () => {
 
     if (appMode === 'sales') {
       document.title = isAr
-        ? 'تحليل المبيعات ونقاط القوة والضعف | DataSolu BI Pro'
-        : 'Sales Analysis, SWOT & Growth Proposals | DataSolu BI Pro';
+        ? 'تحليل المبيعات والكاشير | PharPlus'
+        : 'Sales & Cashier Analytics | PharPlus';
       if (metaDesc) {
         metaDesc.setAttribute(
           'content',
           isAr
-            ? 'قسم تحليل المبيعات والأداء المالي من ملفات الإكسيل: ربط أعمدة المبيعات والأرباح، تشخيص نقاط القوة والضعف، ومقترحات عملية لزيادة المبيعات.'
-            : 'Sales & financial performance analysis from Excel files: column mapping, SWOT strengths & weaknesses diagnosis, and actionable revenue growth tips.'
+            ? 'قسم تحليل مبيعات الصيدلية والكاشير وطرق الدفع ونقاط القوة والضعف من جوليب أو الإكسيل.'
+            : 'Pharmacy sales, cashier performance, payment mix, and SWOT analytics from Juleb or Excel.'
         );
       }
     } else if (appMode === 'inventory') {
       document.title = isAr
-        ? 'تحليل المخزون والأصناف الأكثر مبيعاً والأصناف الكينج | DataSolu BI Pro'
-        : 'Inventory, Best-Sellers, King Items & Restock Analysis | DataSolu BI Pro';
+        ? 'تحليل المخزون والرواكد والأسعار | PharPlus'
+        : 'Inventory, Dead Stock & Margin Analytics | PharPlus';
       if (metaDesc) {
         metaDesc.setAttribute(
           'content',
           isAr
-            ? 'قسم تحليل المخزون وحركة الأصناف من الإكسيل: تحديد فترة المبيعات، تصنيف الأصناف السريعة والمتوسطة والضعيفة، اكتشاف الأصناف الكينج، واقتراح كميات التوريد.'
-            : 'Inventory & SKU velocity analysis from Excel: manual or date period duration, ABC fast/medium/slow classification, King Items, and suggested order quantities.'
+            ? 'قسم تحليل مخزون الصيدلية والرواكد والأسعار والهوامش واقتراح كميات التوريد.'
+            : 'Pharmacy inventory velocity, dead stock aging, price margin audit, and restock calculation.'
         );
       }
-    } else if (appMode === 'stocks') {
+    } else if (appMode === 'stocktake') {
       document.title = isAr
-        ? 'تحليل البورصة وإدارة المحفظة والخطط الاسترشادية | DataSolu BI Pro'
-        : 'Stock Market Analysis, Portfolio Tracker & Trade Plans | DataSolu BI Pro';
+        ? 'جرد الصيدلية الذكي (GS1 + ربط الهواتف) | PharPlus'
+        : 'Smart Pharmacy Stocktake (GS1 & Multi-Phone) | PharPlus';
       if (metaDesc) {
         metaDesc.setAttribute(
           'content',
           isAr
-            ? 'منصة تحليل البورصة الاسترشادية المتكاملة: ترشيحات الموقع المفضلة، الرأي الشخصي، تتبع شراء وبيع الأسهم بالمحفظة، وبناء الخطط المحتملة والسيناريوهات (للاسترشاد فقط بدون توصيات).'
-            : 'Integrated Stock Market Guidance Platform: Featured picks, personal thesis notes, buy/sell portfolio tracking, and risk-managed trade plans (for guidance only).'
+            ? 'نظام جرد الصيدلية المتكامل مع جوليب: أقسام وأرفف، تثبيت المعدود، فروقات الشراء والبيع، قراءة GS1، وربط متعدد الهواتف.'
+            : 'Integrated pharmacy stocktaking synced with Juleb: shelves, item locking, cost/sale variances, GS1 parsing, and multi-phone QR scanning.'
         );
       }
     } else if (appMode === 'guide') {
       document.title = isAr
-        ? 'دليل تشغيل السيرفر الموحّد وربط جوليب | DataSolu BI Pro'
-        : 'Unified Server & Juleb Extension Setup Guide | DataSolu BI Pro';
+        ? 'دليل السيرفر الموحّد وإضافة جوليب | PharPlus'
+        : 'Unified Server & Juleb Extension Guide | PharPlus';
     } else {
       document.title = isAr
-        ? 'DataSolu BI Pro | منصة تحليل المبيعات والمخزون والبورصة المتكاملة'
-        : 'DataSolu BI Pro | Smart Sales, Inventory & Stock Market Analytics Platform';
+        ? 'PharPlus | منصة الأدوات المساعدة للصيدلي والصيدلية'
+        : 'PharPlus | Pharmacist & Pharmacy Assistant Tools';
     }
   }, [appMode, isAr]);
 
@@ -384,6 +393,7 @@ export const App: React.FC = () => {
 
   // On mount: check unified server + automatically pull & apply actual branch data
   useEffect(() => {
+    if (joinRoomCode) return;
     let cancelled = false;
 
     const bootSync = async () => {
@@ -584,6 +594,10 @@ export const App: React.FC = () => {
     }
   };
 
+  if (joinRoomCode) {
+    return <MobileScannerView roomCode={joinRoomCode} isAr={isAr} />;
+  }
+
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-900 transition-colors duration-200 flex flex-col font-cairo">
       {/* Top Navigation */}
@@ -626,7 +640,7 @@ export const App: React.FC = () => {
               <span className="text-slate-600 dark:text-slate-300">
                 {updateInfo.updateAvailable
                   ? isAr
-                    ? `(الحالي على جهازك: v${updateInfo.runningVersion || '?'} — يخدم deposit + الملصقات + DataSolu)`
+                    ? `(الحالي على جهازك: v${updateInfo.runningVersion || '?'} — يخدم deposit + الملصقات + PharPlus)`
                     : `(Running: v${updateInfo.runningVersion || '?'})`
                   : isAr
                   ? `(المثبت: v${updateInfo.runningExtensionVersion || '?'} ← الجديد: v${updateInfo.latestExtensionVersion})`
@@ -684,8 +698,8 @@ export const App: React.FC = () => {
 
       {/* Main Content Body */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-10 space-y-8">
-        {/* Live Branch Sync Status Strip on Home, Sales, Inventory */}
-        {(appMode === 'home' || appMode === 'sales' || appMode === 'inventory') && (
+        {/* Live Branch Sync Status Strip on Home, Stocktake, Sales, Inventory */}
+        {(appMode === 'home' || appMode === 'stocktake' || appMode === 'sales' || appMode === 'inventory') && (
           <div className="rounded-2xl bg-white dark:bg-slate-800/95 border border-slate-200 dark:border-slate-700 px-4 py-3 shadow-xs flex flex-wrap items-center justify-between gap-3 text-xs">
             <div className="flex flex-wrap items-center gap-2.5">
               <span
@@ -794,8 +808,8 @@ export const App: React.FC = () => {
                   <Sparkles className="w-3.5 h-3.5 text-brand-500" />
                   <span>
                     {isAr
-                      ? 'منصة DataSolu للتحليلات البيانية الذكية'
-                      : 'DataSolu Modular Data Analytics Platform'}
+                      ? 'منصة PharPlus لأدوات الصيدلي والصيدلية'
+                      : 'PharPlus Pharmacist & Pharmacy Toolkit'}
                   </span>
                 </span>
                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 text-xs font-bold border border-emerald-200 dark:border-emerald-800">
@@ -810,14 +824,14 @@ export const App: React.FC = () => {
 
               <h1 className="text-2xl sm:text-4xl font-black text-slate-900 dark:text-white tracking-tight leading-tight">
                 {isAr
-                  ? 'اختر وحدة التحليلات للبدء فوراً'
-                  : 'Select Your Analytics Module'}
+                  ? 'أدوات الصيدلية الذكية في مكان واحد'
+                  : 'Smart Pharmacy Tools in One Workspace'}
               </h1>
 
               <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 max-w-2xl mx-auto">
                 {isAr
-                  ? 'منصة موحدة لتحليل البيانات المالية والتشغيلية والأسواق، مصممة بمرونة لإضافة وحدات تحليلية متخصصة مع حفظ محلي مستقل لكل قسم.'
-                  : 'A unified, extensible analytics suite for financial, operational, and market data with independent local storage per module.'}
+                  ? 'جرد الصيدلية بالأرفف وقراءة GS1 وربط الهواتف، تحليل المخزون والرواكد والأسعار، ومتابعة المبيعات والكاشير مع الربط المباشر مع جوليب.'
+                  : 'Shelf stocktaking with GS1 & multi-phone scanning, inventory & dead-stock analytics, and branch sales synced live with Juleb.'}
               </p>
             </div>
 
@@ -1001,60 +1015,60 @@ export const App: React.FC = () => {
                 </div>
               </div>
 
-              {/* MODULE 3: STOCK MARKET & PORTFOLIO INTELLIGENCE CARD (تحليلات الأسواق والمحفظة) */}
+              {/* MODULE 3: PHARMACY STOCKTAKE CARD (جرد الصيدلية الذكي) */}
               <div
                 onClick={() => {
-                  setAppMode('stocks');
-                  setActiveTab('stocks_overview');
+                  setAppMode('stocktake');
+                  setActiveTab('stocktake_dashboard');
                 }}
-                className="cursor-pointer group relative rounded-2xl bg-white dark:bg-slate-800/90 border border-slate-200/90 dark:border-slate-700/80 hover:border-brand-500 dark:hover:border-brand-400 p-6 shadow-sm hover:shadow-xl hover:shadow-brand-500/10 transition-all duration-200 flex flex-col justify-between overflow-hidden md:col-span-2 lg:col-span-1"
+                className="cursor-pointer group relative rounded-2xl bg-white dark:bg-slate-800/90 border-2 border-brand-400/70 dark:border-brand-500/70 hover:border-brand-600 p-6 shadow-sm hover:shadow-xl hover:shadow-brand-500/15 transition-all duration-200 flex flex-col justify-between overflow-hidden md:col-span-2 lg:col-span-1"
               >
                 <div className="space-y-4 relative z-10">
                   <div className="flex items-center justify-between">
                     <div className="w-12 h-12 rounded-2xl bg-brand-600 text-white flex items-center justify-center shadow-md shadow-brand-600/25 group-hover:scale-105 transition-transform">
-                      <CandlestickChart className="w-6 h-6" />
+                      <ClipboardCheck className="w-6 h-6" />
                     </div>
-                    <span className="px-3 py-1 rounded-full text-[11px] font-extrabold bg-brand-50 dark:bg-brand-950/80 text-brand-700 dark:text-brand-300 border border-brand-200 dark:border-brand-800">
-                      {isAr ? 'تحليلات الأسواق والمحافظ' : 'Markets & Portfolios'}
+                    <span className="px-3 py-1 rounded-full text-[11px] font-extrabold bg-emerald-50 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                      {isAr ? 'جرد جوليب المباشر' : 'Live Juleb Stocktake'}
                     </span>
                   </div>
 
                   <div>
                     <h2 className="text-lg sm:text-xl font-black text-slate-900 dark:text-white group-hover:text-brand-600 dark:group-hover:text-brand-400 transition-colors">
                       {isAr
-                        ? 'تحليلات الأسهم وإدارة المحفظة'
-                        : 'Stock Market & Portfolio Analytics'}
+                        ? 'جرد الصيدلية الذكي بالأرفف'
+                        : 'Smart Shelf Stocktaking'}
                     </h2>
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">
                       {isAr
-                        ? 'فحص الأسعار والمؤشرات الفنية، تتبع صفقات المحفظة والتوزيعات، وبناء خطط التداول الاسترشادية.'
-                        : 'Live market scanner, technical indicators, multi-currency portfolio tracker, and trade plans.'}
+                        ? 'جرد كامل لأصناف جوليب بالأرفف، تثبيت المعدود، وحساب الزيادة والنقص بالشراء والبيع وتصدير Excel.'
+                        : 'Shelf-by-shelf Juleb stocktake with item locking, dual Cost/Sale variance, and 6-sheet Excel export.'}
                     </p>
                   </div>
 
                   <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-700/60">
                     <div className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-200">
-                      <Wallet className="w-4 h-4 text-brand-500 flex-shrink-0" />
+                      <Barcode className="w-4 h-4 text-brand-500 flex-shrink-0" />
                       <span>
                         {isAr
-                          ? 'تتبع المحفظة والتوزيعات النقدية وتوحيد العملات'
-                          : 'Multi-currency portfolio, P&L & dividends tracker'}
+                          ? 'قراءة باركود GS1 وتصحيح لغة السكانر تلقائياً'
+                          : 'GS1 GTIN extraction & auto Arabic scanner fix'}
                       </span>
                     </div>
                     <div className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-200">
-                      <Compass className="w-4 h-4 text-brand-500 flex-shrink-0" />
+                      <Smartphone className="w-4 h-4 text-brand-500 flex-shrink-0" />
                       <span>
                         {isAr
-                          ? 'قرارات استرشادية للأسهم المشتراة ومحاكاة التعديل'
-                          : 'Indicator-based candidate decisions & cost simulator'}
+                          ? 'ربط أكثر من هاتف بالكاميرا (QR) + جرد أعمى'
+                          : 'Multi-phone QR camera scanning + Blind Count mode'}
                       </span>
                     </div>
                     <div className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-200">
-                      <ShieldAlert className="w-4 h-4 text-amber-500 flex-shrink-0" />
+                      <Layers className="w-4 h-4 text-emerald-500 flex-shrink-0" />
                       <span>
                         {isAr
-                          ? 'للاسترشاد التحليلي وتنظيم المحفظة بدون توصيات'
-                          : 'Analytical guidance only — 100% local storage'}
+                          ? 'استبعاد رصيد 0 من غير المعدود وحفظ الأرشيف'
+                          : 'Auto-excludes 0-stock from uncounted + session archive'}
                       </span>
                     </div>
                   </div>
@@ -1062,10 +1076,10 @@ export const App: React.FC = () => {
 
                 <div className="mt-6 pt-4 border-t border-slate-100 dark:border-slate-700/60 flex items-center justify-between gap-2">
                   <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
-                    {isAr ? 'تداول • EGX • US • DFM' : 'Tadawul • EGX • US • UAE'}
+                    {isAr ? 'GS1 • QR • Excel • لوحة معلومات' : 'GS1 • QR • Excel • Dashboard'}
                   </span>
                   <span className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand-600 group-hover:bg-brand-700 text-white text-xs font-extrabold shadow-sm transition-all">
-                    <span>{isAr ? 'فتح القسم' : 'Open'}</span>
+                    <span>{isAr ? 'فتح الجرد' : 'Open'}</span>
                     {dir === 'rtl' ? (
                       <ArrowLeft className="w-3.5 h-3.5 group-hover:-translate-x-0.5 transition-transform" />
                     ) : (
@@ -1104,7 +1118,7 @@ export const App: React.FC = () => {
               </button>
             </div>
 
-            {/* Extensible Analytics Platform Banner (قابلية إضافة وحدات تحليلية جديدة) */}
+            {/* Extensible Pharmacy Toolkit Banner */}
             <div className="rounded-2xl bg-white dark:bg-slate-800/70 border border-dashed border-slate-300 dark:border-slate-700 p-4 sm:p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 rounded-xl bg-brand-50 dark:bg-brand-950/80 text-brand-600 dark:text-brand-400 border border-brand-200 dark:border-brand-800 flex items-center justify-center flex-shrink-0">
@@ -1113,25 +1127,25 @@ export const App: React.FC = () => {
                 <div>
                   <h3 className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white">
                     {isAr
-                      ? 'بنية تحليلات مرنة وقابلة للتوسع (Modular Analytics Architecture)'
-                      : 'Extensible Modular Analytics Architecture'}
+                      ? 'منصة PharPlus القابلة للتوسع بأدوات الصيدلي'
+                      : 'Extensible PharPlus Pharmacist Toolkit'}
                   </h3>
                   <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                     {isAr
-                      ? 'صُممت المنصة لاستيعاب وحدات تحليلية إضافية بنفس الهوية البصرية الموحدة (مثل: تحليلات العملاء والولاء، القوائم والتدفقات المالية، وتحليلات الموارد البشرية).'
-                      : 'Built on a unified design system ready to plug in additional analytics modules (Customer Cohorts, Financial Statements, HR & Operations).'}
+                      ? 'بنية مرنة جاهزة لإضافة المزيد من الأدوات المساعدة للصيدلي والصيدلية بنفس الربط المباشر مع جوليب.'
+                      : 'Modular architecture ready for additional pharmacist and pharmacy helper tools synced with Juleb.'}
                   </p>
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold text-slate-500 dark:text-slate-400">
                 <span className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                  {isAr ? '+ تحليلات العملاء' : '+ Customer Analytics'}
+                  {isAr ? '✓ جرد الأرفف و GS1' : '✓ Shelf Stocktake & GS1'}
                 </span>
                 <span className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                  {isAr ? '+ التدفقات المالية' : '+ Cashflow Analytics'}
+                  {isAr ? '✓ الرواكد والأسعار' : '✓ Dead Stock & Margins'}
                 </span>
                 <span className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                  {isAr ? '+ تقارير مخصصة' : '+ Custom BI'}
+                  {isAr ? '+ أدوات صيدلانية قادمة' : '+ Upcoming Rx Tools'}
                 </span>
               </div>
             </div>
@@ -1443,15 +1457,18 @@ export const App: React.FC = () => {
         )}
 
         {/* =====================================================================
-            VIEW 4: STOCK MARKET & PORTFOLIO INTELLIGENCE WORKSPACE (قسم تحليل البورصة المتكامل)
+            VIEW 4: PHARMACY STOCKTAKING WORKSPACE (قسم جرد الصيدلية الذكي)
            ===================================================================== */}
-        {appMode === 'stocks' && (
-          <div id="dashboard-export-area" className="space-y-8">
-            <StockMarketAnalysis
-              activeSubTab={activeTab}
-              setActiveSubTab={setActiveTab}
-            />
-          </div>
+        {appMode === 'stocktake' && (
+          <StocktakeWorkspace
+            activeSubTab={activeTab}
+            setActiveSubTab={setActiveTab}
+            liveSnapshot={liveSnapshot}
+            extensionReady={serverStatus.extensionReady}
+            syncingLive={syncingLive}
+            onTriggerSync={() => handleLiveSyncFromJuleb(syncPeriodDays, false)}
+            isAr={isAr}
+          />
         )}
 
         {/* =====================================================================
@@ -1476,7 +1493,7 @@ export const App: React.FC = () => {
       <footer className="border-t border-slate-200 dark:border-slate-800 bg-white/50 dark:bg-slate-900/50 py-5 pb-20 md:pb-6 mt-12 transition-colors">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-bold text-slate-700 dark:text-slate-200">DataSolu</span>
+            <span className="font-bold text-slate-700 dark:text-slate-200">PharPlus</span>
             <button
               type="button"
               onClick={() => window.dispatchEvent(new CustomEvent('datasolu:open-changelog'))}
@@ -1493,12 +1510,6 @@ export const App: React.FC = () => {
               {isAr
                 ? '🔒 حفظ ومعالجة محلية 100% على جهازك'
                 : '🔒 100% Local Device Storage'}
-            </span>
-            <span className="text-slate-300 dark:text-slate-700">|</span>
-            <span className="text-amber-700 dark:text-amber-400 font-semibold">
-              {isAr
-                ? 'تحليلات الأسهم للاسترشاد الشخصي فقط بدون توصيات'
-                : 'Stock analytics for guidance only'}
             </span>
           </div>
         </div>

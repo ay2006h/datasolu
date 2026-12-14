@@ -1,9 +1,9 @@
 export const en = {
   app: {
-    name: 'DataSolu',
-    title: 'Smart Business Data Analytics Platform',
-    tagline: 'Transform Excel sheets into interactive dashboards and executive business insights',
-    poweredBy: 'Smart Business Analytics',
+    name: 'PharPlus',
+    title: 'Smart Pharmacist & Pharmacy Assistant Tools',
+    tagline: 'Integrated pharmacy toolkit: smart shelf stocktaking with GS1, inventory & dead-stock analytics, and branch sales',
+    poweredBy: 'PharPlus Pharmacy Suite',
   },
   nav: {
     dashboard: 'Dashboard',

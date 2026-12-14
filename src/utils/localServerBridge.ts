@@ -13,8 +13,8 @@ import {
 } from '../types';
 import { analyzeColumns } from './excelParser';
 
-export const EXPECTED_SERVER_VERSION = '3.4.0';
-export const EXPECTED_EXTENSION_VERSION = '2.6.0';
+export const EXPECTED_SERVER_VERSION = '3.5.0';
+export const EXPECTED_EXTENSION_VERSION = '2.7.0';
 
 const LOCAL_SYNC_ENDPOINTS = ['http://127.0.0.1:8080', 'http://localhost:8080'];
 const LOCAL_PRINT_ENDPOINTS = ['http://127.0.0.1:9123', 'http://localhost:9123'];
@@ -591,6 +591,106 @@ export async function triggerBranchLiveSync(
     };
   }
   return res;
+}
+
+export async function lookupBarcodeInJuleb(code: string): Promise<{
+  ok: boolean;
+  notFound?: boolean;
+  parsedCode?: string;
+  product?: {
+    id: number;
+    name: string;
+    code: string;
+    barcode: string;
+    gtin?: string;
+    extraBarcodes?: string[];
+    category: string;
+    salePrice: number;
+    costPrice: number;
+    onHand: number;
+    available: number;
+  };
+  error?: string;
+}> {
+  const res = await sendExtensionMessage<any>('DATASOLU_LOOKUP_BARCODE', { code }, 15000);
+  if (!res) {
+    return {
+      ok: false,
+      error: 'إضافة جوليب غير متاحة أو تبويب جوليب غير مفتوح.',
+    };
+  }
+  return res;
+}
+
+export async function fetchLocalAnalyticsState(): Promise<{
+  ok: boolean;
+  exists: boolean;
+  updatedAt: number;
+  state: Record<string, any>;
+}> {
+  const orderedSync = [
+    lastDiscoveredSyncBase,
+    ...LOCAL_SYNC_ENDPOINTS.filter((u) => u !== lastDiscoveredSyncBase),
+  ];
+  for (const base of orderedSync) {
+    try {
+      const res = await fetchWithTimeout(`${base}/api/analytics/state`, {}, 4000);
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.ok) {
+          lastDiscoveredSyncBase = base;
+          return {
+            ok: true,
+            exists: Boolean(data.exists),
+            updatedAt: Number(data.updatedAt) || 0,
+            state: data.state && typeof data.state === 'object' ? data.state : {},
+          };
+        }
+      }
+    } catch {
+      // try next
+    }
+  }
+  return { ok: false, exists: false, updatedAt: 0, state: {} };
+}
+
+export async function patchLocalAnalyticsState(
+  patch: Record<string, any>
+): Promise<{ ok: boolean; updatedAt?: number }> {
+  const orderedSync = [
+    lastDiscoveredSyncBase,
+    ...LOCAL_SYNC_ENDPOINTS.filter((u) => u !== lastDiscoveredSyncBase),
+  ];
+  for (const base of orderedSync) {
+    try {
+      const current = await fetchWithTimeout(`${base}/api/analytics/state`, {}, 3500);
+      let prevState: Record<string, any> = {};
+      if (current.ok) {
+        const j = await current.json();
+        if (j && j.state && typeof j.state === 'object') {
+          prevState = j.state;
+        }
+      }
+      const nextState = { ...prevState, ...patch };
+      const postRes = await fetchWithTimeout(
+        `${base}/api/analytics/state`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: nextState }),
+        },
+        8000
+      );
+      if (postRes.ok) {
+        const pj = await postRes.json();
+        lastDiscoveredSyncBase = base;
+        return { ok: Boolean(pj?.ok), updatedAt: Number(pj?.updatedAt) || Date.now() };
+      }
+    } catch {
+      // try next
+    }
+  }
+  return { ok: false };
 }
 
 export async function fetchItemMovementCard(params: {
