@@ -75,6 +75,9 @@ export function normalizeSessionLifecycle(s: StocktakeSession): StocktakeSession
   return {
     ...s,
     status,
+    lifecycleVersion: Number(s.lifecycleVersion) || 1,
+    statusUpdatedAt:
+      Number(s.statusUpdatedAt) || s.archivedAt || s.endedAt || s.createdAt,
     startedAt: s.startedAt || s.createdAt,
     endedAt:
       status === 'active'
@@ -214,9 +217,29 @@ function mergeTwoSessions(a: StocktakeSession, b: StocktakeSession): StocktakeSe
   const nb = normalizeSessionLifecycle(b);
   const sa = getStocktakeSessionStatus(na);
   const sb = getStocktakeSessionStatus(nb);
+  const va = Number(na.lifecycleVersion) || 1;
+  const vb = Number(nb.lifecycleVersion) || 1;
 
-  // One-way lifecycle ratchet: archived > ended > active.
-  // An archived or ended session on either side can never revert to active.
+  // Explicit lifecycle transitions bump lifecycleVersion so Reopen/Unarchive/End/Archive
+  // propagate cleanly across browsers while stale copies cannot revert them.
+  if (va !== vb) {
+    const winner = va > vb ? na : nb;
+    const loser = winner === na ? nb : na;
+    const winnerStatus = getStocktakeSessionStatus(winner);
+    if (winnerStatus === 'active' && (loser.updatedAt || 0) > (winner.updatedAt || 0)) {
+      return normalizeSessionLifecycle({
+        ...loser,
+        status: 'active',
+        endedAt: null,
+        archivedAt: null,
+        lifecycleVersion: winner.lifecycleVersion,
+        statusUpdatedAt: winner.statusUpdatedAt,
+      });
+    }
+    return winner;
+  }
+
+  // Fallback for equal lifecycleVersion: one-way ratchet archived > ended > active
   if (STATUS_RANK[sa] !== STATUS_RANK[sb]) {
     const higher = STATUS_RANK[sa] > STATUS_RANK[sb] ? na : nb;
     const lower = higher === na ? nb : na;
@@ -331,19 +354,24 @@ export async function syncStocktakeStoreWithLocalServer(
 
   const merged = mergeStocktakeStores(local, remoteRes.store);
   const localSignature = JSON.stringify({
-    ids: local.sessions.map((s) => `${s.id}:${getStocktakeSessionStatus(s)}:${s.updatedAt}`),
+    ids: local.sessions.map(
+      (s) => `${s.id}:${getStocktakeSessionStatus(s)}:${s.lifecycleVersion || 1}:${s.updatedAt}`
+    ),
     active: local.activeSessionId,
     del: local.deletedIds,
   });
   const mergedSignature = JSON.stringify({
-    ids: merged.sessions.map((s) => `${s.id}:${getStocktakeSessionStatus(s)}:${s.updatedAt}`),
+    ids: merged.sessions.map(
+      (s) => `${s.id}:${getStocktakeSessionStatus(s)}:${s.lifecycleVersion || 1}:${s.updatedAt}`
+    ),
     active: merged.activeSessionId,
     del: merged.deletedIds,
   });
   const remoteSignature = JSON.stringify({
-    ids: remoteRes.store.sessions.map(
-      (s) => `${s.id}:${getStocktakeSessionStatus(normalizeSessionLifecycle(s))}:${s.updatedAt}`
-    ),
+    ids: remoteRes.store.sessions.map((s) => {
+      const ns = normalizeSessionLifecycle(s);
+      return `${s.id}:${getStocktakeSessionStatus(ns)}:${ns.lifecycleVersion || 1}:${s.updatedAt}`;
+    }),
     active: remoteRes.store.activeSessionId,
     del: remoteRes.store.deletedIds,
   });

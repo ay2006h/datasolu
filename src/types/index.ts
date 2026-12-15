@@ -602,6 +602,8 @@ export interface StocktakeSession {
   sourceSystem: 'juleb' | 'estock' | 'excel';
   currencyCode: string;
   status?: 'active' | 'ended' | 'archived';
+  lifecycleVersion?: number;
+  statusUpdatedAt?: number;
   startedAt?: number;
   endedAt?: number | null;
   createdAt: number;

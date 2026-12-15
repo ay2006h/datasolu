@@ -19,6 +19,9 @@ import {
   Clock,
   Server,
   ArrowLeft,
+  RotateCcw,
+  ArchiveRestore,
+  GitMerge,
 } from 'lucide-react';
 import {
   BranchAnalyticsSnapshot,
@@ -43,10 +46,13 @@ import {
   isSessionActive,
   isSessionReadOnly,
   lockAllCountedInSession,
+  mergeStocktakeSessions,
   refreshSessionCatalogFromSnapshot,
   renameSectionInSession,
   roundQty,
   setItemSectionQtyInSession,
+  setItemTotalQtyInSession,
+  StocktakeMergeMode,
   toggleItemLockInSession,
 } from '../../utils/stocktakeEngine';
 import {
@@ -108,6 +114,11 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
   const [viewingSessionId, setViewingSessionId] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [showArchiveModal, setShowArchiveModal] = useState(false);
+  const [showMergeModal, setShowMergeModal] = useState(false);
+  const [mergeFirstId, setMergeFirstId] = useState<string>('');
+  const [mergeSecondId, setMergeSecondId] = useState<string>('');
+  const [mergeMode, setMergeMode] = useState<StocktakeMergeMode>('sum');
+  const [mergeTitle, setMergeTitle] = useState<string>('');
   const [localServerOnline, setLocalServerOnline] = useState(false);
   const [manualSyncingServer, setManualSyncingServer] = useState(false);
 
@@ -1177,6 +1188,8 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
         ? {
             ...s,
             status: 'archived' as const,
+            lifecycleVersion: (s.lifecycleVersion || 1) + 1,
+            statusUpdatedAt: now,
             endedAt: s.endedAt || now,
             archivedAt: s.archivedAt || now,
             updatedAt: now,
@@ -1210,6 +1223,8 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
     const ended: StocktakeSession = {
       ...cur,
       status: 'ended',
+      lifecycleVersion: (cur.lifecycleVersion || 1) + 1,
+      statusUpdatedAt: now,
       endedAt: now,
       updatedAt: now,
     };
@@ -1248,6 +1263,8 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
         ? {
             ...s,
             status: 'archived' as const,
+            lifecycleVersion: (s.lifecycleVersion || 1) + 1,
+            statusUpdatedAt: now,
             endedAt: s.endedAt || now,
             archivedAt: s.archivedAt || now,
             updatedAt: now,
@@ -1313,6 +1330,189 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
     persistStore(nextList, nextActiveId, nextDeleted, true);
   };
 
+  const handleUnarchiveSession = (sessionId: string) => {
+    const target = sessionsRef.current.find((s) => s.id === sessionId);
+    if (!target || getStocktakeSessionStatus(target) !== 'archived') return;
+    const now = Date.now();
+    const nextList = sessionsRef.current.map((s) =>
+      s.id === sessionId
+        ? {
+            ...s,
+            status: 'ended' as const,
+            archivedAt: null,
+            endedAt: s.endedAt || s.archivedAt || now,
+            lifecycleVersion: (s.lifecycleVersion || 1) + 1,
+            statusUpdatedAt: now,
+            updatedAt: now,
+          }
+        : s
+    );
+    setSessions(nextList);
+    persistStore(nextList, activeSessionIdRef.current, deletedIdsRef.current, true);
+  };
+
+  const handleReopenSession = (sessionId: string) => {
+    const target = sessionsRef.current.find((s) => s.id === sessionId);
+    if (!target) return;
+    const targetStatus = getStocktakeSessionStatus(target);
+    if (targetStatus === 'active') {
+      setActiveSessionIdState(target.id);
+      setViewingSessionId(null);
+      setShowArchiveModal(false);
+      return;
+    }
+
+    const currentActive = activeSessionRef.current;
+    const hasOtherActive = Boolean(currentActive && currentActive.id !== target.id);
+    const confirmMsg = hasOtherActive
+      ? isAr
+        ? `يوجد جرد نشط حالياً («${currentActive!.title}»). سيتم إيقافه مؤقتاً (إنهاء) وإعادة فتح «${target.title}» لتكملة الجرد عليه. متابعة؟`
+        : `"${currentActive!.title}" is currently active. It will be paused (ended) and "${target.title}" will reopen to resume counting. Continue?`
+      : targetStatus === 'archived'
+      ? isAr
+        ? `إلغاء أرشفة وإعادة فتح جرد «${target.title}» لتكملة الجرد عليه؟`
+        : `Unarchive and reopen "${target.title}" to resume counting?`
+      : isAr
+      ? `إعادة فتح جرد «${target.title}» لتكملة الجرد عليه؟`
+      : `Reopen "${target.title}" to resume counting?`;
+
+    if (!window.confirm(confirmMsg)) return;
+
+    const now = Date.now();
+    if (hasOtherActive) {
+      hostRef.current?.destroy();
+      hostRef.current = null;
+      setHostReady(false);
+      setConnectedPhones([]);
+      setLanPhones([]);
+      clearStocktakeLanHub().catch(() => {});
+    }
+
+    const nextList = sessionsRef.current.map((s) => {
+      if (s.id === target.id) {
+        return {
+          ...s,
+          status: 'active' as const,
+          endedAt: null,
+          archivedAt: null,
+          lifecycleVersion: (s.lifecycleVersion || 1) + 1,
+          statusUpdatedAt: now,
+          updatedAt: now,
+        };
+      }
+      if (currentActive && s.id === currentActive.id) {
+        return {
+          ...s,
+          status: 'ended' as const,
+          endedAt: now,
+          lifecycleVersion: (s.lifecycleVersion || 1) + 1,
+          statusUpdatedAt: now,
+          updatedAt: now,
+        };
+      }
+      return s;
+    });
+
+    lastPushedCatalogSigRef.current = '';
+    lastLanSeqRef.current = 0;
+    setSessions(nextList);
+    setActiveSessionIdState(target.id);
+    setViewingSessionId(null);
+    setShowArchiveModal(false);
+    setActiveSubTab('stocktake_dashboard');
+    persistStore(nextList, target.id, deletedIdsRef.current, true);
+  };
+
+  const openMergeModal = (preselectId?: string) => {
+    const list = sessionsRef.current;
+    if (list.length < 2) return;
+    const first =
+      (preselectId && list.find((s) => s.id === preselectId)) ||
+      displayedSession ||
+      list[0];
+    const second = list.find((s) => s.id !== first.id) || list[1];
+    setMergeFirstId(first.id);
+    setMergeSecondId(second.id);
+    setMergeMode('sum');
+    setMergeTitle(
+      isAr
+        ? `دمج: ${first.title} + ${second.title}`
+        : `Merged: ${first.title} + ${second.title}`
+    );
+    setShowMergeModal(true);
+  };
+
+  const handleExecuteMerge = () => {
+    const list = sessionsRef.current;
+    const sessionA = list.find((s) => s.id === mergeFirstId);
+    const sessionB = list.find((s) => s.id === mergeSecondId);
+    if (!sessionA || !sessionB || sessionA.id === sessionB.id) return;
+
+    const currentActive = activeSessionRef.current;
+    if (
+      currentActive &&
+      currentActive.id !== sessionA.id &&
+      currentActive.id !== sessionB.id &&
+      !window.confirm(
+        isAr
+          ? `سيتم إيقاف الجرد النشط الحالي («${currentActive.title}») مؤقتاً، وأرشفة الجردين المدموجين كنسخة احتياطية، وفتح الجرد المدمج الجديد. متابعة؟`
+          : `Pause "${currentActive.title}", archive both source stocktakes as backups, and open the merged stocktake?`
+      )
+    ) {
+      return;
+    }
+
+    const now = Date.now();
+    const merged = mergeStocktakeSessions(sessionA, sessionB, {
+      mode: mergeMode,
+      title: mergeTitle,
+      isAr,
+    });
+
+    hostRef.current?.destroy();
+    hostRef.current = null;
+    setHostReady(false);
+    setConnectedPhones([]);
+    setLanPhones([]);
+    clearStocktakeLanHub().catch(() => {});
+
+    const updatedOriginals = list.map((s) => {
+      if (s.id === sessionA.id || s.id === sessionB.id) {
+        return {
+          ...s,
+          status: 'archived' as const,
+          endedAt: s.endedAt || now,
+          archivedAt: s.archivedAt || now,
+          lifecycleVersion: (s.lifecycleVersion || 1) + 1,
+          statusUpdatedAt: now,
+          updatedAt: now,
+        };
+      }
+      if (currentActive && s.id === currentActive.id) {
+        return {
+          ...s,
+          status: 'ended' as const,
+          endedAt: now,
+          lifecycleVersion: (s.lifecycleVersion || 1) + 1,
+          statusUpdatedAt: now,
+          updatedAt: now,
+        };
+      }
+      return s;
+    });
+
+    const nextList = [merged, ...updatedOriginals];
+    lastPushedCatalogSigRef.current = '';
+    lastLanSeqRef.current = 0;
+    setSessions(nextList);
+    setActiveSessionIdState(merged.id);
+    setViewingSessionId(null);
+    setShowMergeModal(false);
+    setShowArchiveModal(false);
+    setActiveSubTab('stocktake_dashboard');
+    persistStore(nextList, merged.id, deletedIdsRef.current, true);
+  };
+
   const handleRefreshCatalogOnly = () => {
     if (!activeSessionRef.current || isSessionReadOnly(activeSessionRef.current)) return;
     if (!liveSnapshot || !liveSnapshot.products?.length) {
@@ -1338,6 +1538,8 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
             ? {
                 ...s,
                 status: 'archived' as const,
+                lifecycleVersion: (s.lifecycleVersion || 1) + 1,
+                statusUpdatedAt: now,
                 endedAt: s.endedAt || now,
                 archivedAt: s.archivedAt || now,
                 updatedAt: now,
@@ -1412,6 +1614,166 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
     return <MobileScannerView roomCode={joinRoomCode} isAr={isAr} />;
   }
 
+  // Merge Two Stocktakes Modal
+  const renderMergeModal = () => {
+    if (!showMergeModal || sessions.length < 2) return null;
+    const sessA = sessions.find((s) => s.id === mergeFirstId) || null;
+    const sessB = sessions.find((s) => s.id === mergeSecondId) || null;
+    const validPair = Boolean(sessA && sessB && sessA.id !== sessB.id);
+
+    return (
+      <div
+        className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4"
+        onClick={() => setShowMergeModal(false)}
+      >
+        <div
+          className="bg-white dark:bg-slate-800 rounded-2xl max-w-lg w-full p-5 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-4"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-700 pb-3">
+            <div className="flex items-center gap-2">
+              <GitMerge className="w-5 h-5 text-brand-600" />
+              <h3 className="text-base font-black text-slate-900 dark:text-white">
+                {isAr ? 'دمج جردين معاً' : 'Merge Two Stocktakes'}
+              </h3>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowMergeModal(false)}
+              className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <div className="space-y-3 text-xs">
+            <div>
+              <label className="block font-extrabold text-slate-700 dark:text-slate-200 mb-1">
+                {isAr ? 'الجرد الأول' : 'First Stocktake'}
+              </label>
+              <select
+                value={mergeFirstId}
+                onChange={(e) => setMergeFirstId(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-bold"
+              >
+                {sessions.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.title} ({Object.keys(s.records || {}).length} {isAr ? 'صنف معدود' : 'counted'})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block font-extrabold text-slate-700 dark:text-slate-200 mb-1">
+                {isAr ? 'الجرد الثاني' : 'Second Stocktake'}
+              </label>
+              <select
+                value={mergeSecondId}
+                onChange={(e) => setMergeSecondId(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-bold"
+              >
+                {sessions.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.title} ({Object.keys(s.records || {}).length} {isAr ? 'صنف معدود' : 'counted'})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {!validPair && (
+              <div className="p-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 font-bold">
+                {isAr ? 'اختر جردين مختلفين لإتمام الدمج.' : 'Please choose two different stocktakes.'}
+              </div>
+            )}
+
+            <div>
+              <label className="block font-extrabold text-slate-700 dark:text-slate-200 mb-1.5">
+                {isAr ? 'طريقة دمج الأصناف المتكررة في نفس الرف' : 'Duplicate Item Strategy (Same Shelf)'}
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setMergeMode('sum')}
+                  className={`p-3 rounded-xl border text-start transition-all ${
+                    mergeMode === 'sum'
+                      ? 'bg-brand-50 dark:bg-brand-950/50 border-brand-500 text-brand-900 dark:text-brand-200'
+                      : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  <div className="font-black">
+                    {isAr ? 'جمع الكميات (+)' : 'Sum Quantities (+)'}
+                  </div>
+                  <div className="text-[11px] opacity-80 mt-0.5">
+                    {isAr
+                      ? 'مثلاً 3 + 2 = 5 لنفس الصنف في نفس الرف'
+                      : 'e.g. 3 + 2 = 5 for the same SKU & shelf'}
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setMergeMode('latest')}
+                  className={`p-3 rounded-xl border text-start transition-all ${
+                    mergeMode === 'latest'
+                      ? 'bg-brand-50 dark:bg-brand-950/50 border-brand-500 text-brand-900 dark:text-brand-200'
+                      : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  <div className="font-black">
+                    {isAr ? 'أخذ الأحدث وقتاً' : 'Keep Latest Count'}
+                  </div>
+                  <div className="text-[11px] opacity-80 mt-0.5">
+                    {isAr
+                      ? 'الأحدث يستبدل الأقدم لنفس الصنف والرف'
+                      : 'Newer count replaces older for same SKU & shelf'}
+                  </div>
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label className="block font-extrabold text-slate-700 dark:text-slate-200 mb-1">
+                {isAr ? 'اسم الجرد المدمج الجديد' : 'Merged Stocktake Title'}
+              </label>
+              <input
+                type="text"
+                value={mergeTitle}
+                onChange={(e) => setMergeTitle(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-bold"
+              />
+            </div>
+
+            <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-200 font-bold">
+              {isAr
+                ? 'سيتم إنشاء جرد مدمج جديد (نشط) مع الإبقاء على الجردين الأصليين في الأرشيف كنسخة احتياطية.'
+                : 'A new active merged stocktake will be created; both original stocktakes will be kept archived as backups.'}
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-700 text-xs">
+            <button
+              type="button"
+              onClick={() => setShowMergeModal(false)}
+              className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 font-extrabold"
+            >
+              {isAr ? 'إلغاء' : 'Cancel'}
+            </button>
+            <button
+              type="button"
+              disabled={!validPair}
+              onClick={handleExecuteMerge}
+              className="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 disabled:opacity-40 text-white font-extrabold flex items-center gap-1.5"
+            >
+              <GitMerge className="w-4 h-4" />
+              <span>{isAr ? 'تنفيذ الدمج وفتح الجرد الجديد' : 'Merge & Open New Stocktake'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   // Archive / History list renderer used both in landing view and modal
   const renderArchiveModal = () =>
     showArchiveModal && (
@@ -1462,6 +1824,17 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
               <span>{isAr ? 'جلسة جديدة من Excel' : 'New from Excel'}</span>
               <input type="file" accept=".xlsx,.xls,.csv" onChange={handleExcelUpload} className="hidden" />
             </label>
+
+            {sessions.length >= 2 && (
+              <button
+                type="button"
+                onClick={() => openMergeModal()}
+                className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold flex items-center gap-1.5"
+              >
+                <GitMerge className="w-3.5 h-3.5" />
+                <span>{isAr ? 'دمج جردين' : 'Merge Two'}</span>
+              </button>
+            )}
           </div>
 
           <div className="overflow-y-auto space-y-2.5 flex-1 pe-1">
@@ -1518,7 +1891,7 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       {!isCur && (
                         <button
                           type="button"
@@ -1526,17 +1899,46 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
                             if (st === 'active') {
                               setActiveSessionIdState(s.id);
                               setViewingSessionId(null);
-                              persistStore(sessionsRef.current, s.id, deletedIdsRef.current, true);
                             } else {
                               setViewingSessionId(s.id);
                             }
                             setShowArchiveModal(false);
                           }}
-                          className="px-3 py-1.5 rounded-lg bg-brand-600 hover:bg-brand-700 text-white font-extrabold"
+                          className="px-3 py-1.5 rounded-lg bg-slate-200 hover:bg-slate-300 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 font-extrabold"
                         >
                           {st === 'active'
-                            ? isAr ? 'متابعة' : 'Resume'
+                            ? isAr ? 'فتح' : 'Open'
                             : isAr ? 'معاينة' : 'View'}
+                        </button>
+                      )}
+                      {st !== 'active' && (
+                        <button
+                          type="button"
+                          onClick={() => handleReopenSession(s.id)}
+                          className="px-2.5 py-1.5 rounded-lg bg-brand-600 hover:bg-brand-700 text-white font-extrabold flex items-center gap-1"
+                          title={
+                            st === 'archived'
+                              ? isAr ? 'إلغاء الأرشفة وتكملة الجرد' : 'Unarchive & Resume'
+                              : isAr ? 'إعادة فتح وتكملة الجرد' : 'Reopen & Resume'
+                          }
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>
+                            {st === 'archived'
+                              ? isAr ? 'إلغاء الأرشفة وتكملة' : 'Unarchive & Resume'
+                              : isAr ? 'إعادة فتح' : 'Reopen'}
+                          </span>
+                        </button>
+                      )}
+                      {st === 'archived' && (
+                        <button
+                          type="button"
+                          onClick={() => handleUnarchiveSession(s.id)}
+                          className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-extrabold flex items-center gap-1"
+                          title={isAr ? 'إلغاء الأرشفة فقط' : 'Unarchive Only'}
+                        >
+                          <ArchiveRestore className="w-3.5 h-3.5" />
+                          <span>{isAr ? 'إلغاء الأرشفة' : 'Unarchive'}</span>
                         </button>
                       )}
                       {st !== 'archived' && (
@@ -1662,13 +2064,23 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
         {/* Previous Ended / Archived Stocktakes */}
         {sessions.length > 0 && (
           <div className="max-w-3xl mx-auto rounded-2xl bg-white dark:bg-slate-800/95 border border-slate-200 dark:border-slate-700 p-5 shadow-xs space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Archive className="w-4 h-4 text-brand-600" />
                 <h3 className="text-sm font-black text-slate-900 dark:text-white">
                   {isAr ? `سجل الجرود السابقة والأرشيف (${sessions.length})` : `Previous & Archived Stocktakes (${sessions.length})`}
                 </h3>
               </div>
+              {sessions.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={() => openMergeModal()}
+                  className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold flex items-center gap-1.5"
+                >
+                  <GitMerge className="w-3.5 h-3.5" />
+                  <span>{isAr ? 'دمج جردين' : 'Merge Two'}</span>
+                </button>
+              )}
             </div>
             <div className="space-y-2.5">
               {sessions.map((s) => {
@@ -1702,16 +2114,39 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleReopenSession(s.id)}
+                        className="px-3 py-1.5 rounded-lg bg-brand-600 hover:bg-brand-700 text-white font-extrabold flex items-center gap-1"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>
+                          {st === 'archived'
+                            ? isAr ? 'إلغاء الأرشفة وتكملة' : 'Unarchive & Resume'
+                            : isAr ? 'إعادة فتح وتكملة' : 'Reopen & Resume'}
+                        </span>
+                      </button>
+                      {st === 'archived' && (
+                        <button
+                          type="button"
+                          onClick={() => handleUnarchiveSession(s.id)}
+                          className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-extrabold flex items-center gap-1"
+                          title={isAr ? 'إلغاء الأرشفة فقط' : 'Unarchive Only'}
+                        >
+                          <ArchiveRestore className="w-3.5 h-3.5" />
+                          <span>{isAr ? 'إلغاء الأرشفة' : 'Unarchive'}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
                           setViewingSessionId(s.id);
                           setActiveSubTab('stocktake_dashboard');
                         }}
-                        className="px-3 py-1.5 rounded-lg bg-brand-600 hover:bg-brand-700 text-white font-extrabold"
+                        className="px-3 py-1.5 rounded-lg bg-slate-200 hover:bg-slate-300 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 font-extrabold"
                       >
-                        {isAr ? 'معاينة (قراءة فقط)' : 'View (Read-Only)'}
+                        {isAr ? 'معاينة' : 'View'}
                       </button>
                       {st !== 'archived' && (
                         <button
@@ -1756,6 +2191,7 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
         )}
 
         {renderArchiveModal()}
+        {renderMergeModal()}
       </div>
     );
   }
@@ -1789,6 +2225,28 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleReopenSession(displayedSession.id)}
+              className="px-3 py-1.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white font-extrabold flex items-center gap-1.5"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>
+                {displayedStatus === 'archived'
+                  ? isAr ? 'إلغاء الأرشفة وتكملة الجرد' : 'Unarchive & Resume'
+                  : isAr ? 'إعادة فتح وتكملة الجرد' : 'Reopen & Resume'}
+              </span>
+            </button>
+            {displayedStatus === 'archived' && (
+              <button
+                type="button"
+                onClick={() => handleUnarchiveSession(displayedSession.id)}
+                className="px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-extrabold flex items-center gap-1.5"
+              >
+                <ArchiveRestore className="w-3.5 h-3.5" />
+                <span>{isAr ? 'إلغاء الأرشفة فقط' : 'Unarchive Only'}</span>
+              </button>
+            )}
             {displayedStatus !== 'archived' && (
               <button
                 type="button"
@@ -1987,6 +2445,17 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
             <span>{isAr ? 'جرد جديد' : 'New Stocktake'}</span>
           </button>
 
+          {sessions.length >= 2 && (
+            <button
+              type="button"
+              onClick={() => openMergeModal(displayedSession.id)}
+              className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold flex items-center gap-1.5 shadow-xs"
+            >
+              <GitMerge className="w-3.5 h-3.5" />
+              <span>{isAr ? 'دمج جردين' : 'Merge'}</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setShowArchiveModal(true)}
@@ -2129,13 +2598,13 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
           onLockAllCounted={() =>
             updateActiveSession((s) => lockAllCountedInSession(s))
           }
-          onSetItemSectionQty={(productKey, sectionId, qty) =>
+          onSetItemTotalQty={(productKey, totalQty) =>
             updateActiveSession((s) =>
-              setItemSectionQtyInSession(s, {
+              setItemTotalQtyInSession(s, {
                 productKey,
-                sectionId,
-                qty,
-                deviceName: isAr ? 'جدول الأصناف' : 'Items Table',
+                totalQty,
+                deviceName: isAr ? 'تعديل إجمالي الجدول' : 'Items Table Total Edit',
+                fallbackSectionId: s.activeSectionId || s.sections[0]?.id,
               }).session
             )
           }
@@ -2172,6 +2641,7 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
       )}
 
       {renderArchiveModal()}
+      {renderMergeModal()}
     </div>
   );
 };

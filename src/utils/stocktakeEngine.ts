@@ -103,6 +103,8 @@ export function createStocktakeSessionFromSnapshot(
     sourceSystem: snapshot.sourceSystem === 'estock' ? 'estock' : 'juleb',
     currencyCode: detectedCurrency,
     status: 'active',
+    lifecycleVersion: 1,
+    statusUpdatedAt: now,
     startedAt: now,
     endedAt: null,
     createdAt: now,
@@ -199,6 +201,8 @@ export function createStocktakeSessionFromWorkbook(
     sourceSystem: 'excel',
     currencyCode: options.currencyCode || 'SAR',
     status: 'active',
+    lifecycleVersion: 1,
+    statusUpdatedAt: now,
     startedAt: now,
     endedAt: null,
     createdAt: now,
@@ -768,6 +772,77 @@ export function setItemSectionQtyInSession(
   };
 }
 
+export function setItemTotalQtyInSession(
+  session: StocktakeSession,
+  params: {
+    productKey: string;
+    totalQty: number;
+    deviceName: string;
+    fallbackSectionId?: string;
+  }
+): { session: StocktakeSession; blockedByLock: boolean } {
+  const prevRec: StocktakeItemRecord = session.records[params.productKey] || {
+    sectionCounts: {},
+    lockedSections: {},
+    explicitlyCounted: false,
+    locked: false,
+  };
+
+  if (prevRec.locked || Object.values(prevRec.lockedSections || {}).some(Boolean)) {
+    return { session, blockedByLock: true };
+  }
+
+  const cleanQty = Math.max(0, roundQty(params.totalQty));
+
+  let targetSectionId = '';
+  for (const sec of session.sections || []) {
+    if ((Number(prevRec.sectionCounts[sec.id]) || 0) > 0) {
+      targetSectionId = sec.id;
+      break;
+    }
+  }
+  if (!targetSectionId) {
+    const firstNonZero = Object.entries(prevRec.sectionCounts || {}).find(
+      ([, qty]) => (Number(qty) || 0) > 0
+    );
+    if (firstNonZero) {
+      targetSectionId = firstNonZero[0];
+    }
+  }
+  if (!targetSectionId) {
+    targetSectionId =
+      params.fallbackSectionId ||
+      session.activeSectionId ||
+      session.sections[0]?.id ||
+      'sec_1';
+  }
+
+  const nextSectionCounts: Record<string, number> =
+    cleanQty > 0 ? { [targetSectionId]: cleanQty } : {};
+
+  const now = Date.now();
+  return {
+    session: {
+      ...session,
+      updatedAt: now,
+      records: {
+        ...session.records,
+        [params.productKey]: {
+          ...prevRec,
+          sectionCounts: nextSectionCounts,
+          lockedSections: {},
+          locked: false,
+          lockedAt: undefined,
+          explicitlyCounted: true,
+          lastCountedAt: now,
+          lastDevice: params.deviceName,
+        },
+      },
+    },
+    blockedByLock: false,
+  };
+}
+
 export function addCatalogProductAndCount(
   session: StocktakeSession,
   product: StocktakeCatalogProduct,
@@ -1046,5 +1121,249 @@ export function deleteSectionFromSession(
     activeSectionId:
       session.activeSectionId === sectionId ? remaining[0].id : session.activeSectionId,
     records: nextRecords,
+  };
+}
+
+export type StocktakeMergeMode = 'sum' | 'latest';
+
+function normalizeSectionNameKey(name: string): string {
+  return String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+function remapSessionRecord(
+  rec: StocktakeItemRecord | undefined,
+  secMap: Map<string, string>
+): {
+  sectionCounts: Record<string, number>;
+  lockedSections: Record<string, boolean>;
+  hasExplicitLockMap: boolean;
+} {
+  const sectionCounts: Record<string, number> = {};
+  const lockedSections: Record<string, boolean> = {};
+  if (!rec) {
+    return { sectionCounts, lockedSections, hasExplicitLockMap: false };
+  }
+
+  const origLockedMap = rec.lockedSections || {};
+  const hasExplicitLockMap = Object.keys(origLockedMap).length > 0;
+
+  for (const [oldSecId, rawQty] of Object.entries(rec.sectionCounts || {})) {
+    const qty = roundQty(Number(rawQty) || 0);
+    if (qty <= 0 && !rec.explicitlyCounted) continue;
+    const targetSecId = secMap.get(oldSecId) || oldSecId;
+    sectionCounts[targetSecId] = roundQty((sectionCounts[targetSecId] || 0) + qty);
+    const secLocked = isSectionLocked(rec, oldSecId);
+    if (secLocked) {
+      lockedSections[targetSecId] = true;
+    }
+  }
+
+  for (const [oldSecId, isLk] of Object.entries(origLockedMap)) {
+    if (!isLk) continue;
+    const targetSecId = secMap.get(oldSecId) || oldSecId;
+    lockedSections[targetSecId] = true;
+  }
+
+  return { sectionCounts, lockedSections, hasExplicitLockMap };
+}
+
+export function mergeStocktakeSessions(
+  sessionA: StocktakeSession,
+  sessionB: StocktakeSession,
+  options: {
+    mode: StocktakeMergeMode;
+    title?: string;
+    isAr?: boolean;
+  }
+): StocktakeSession {
+  const now = Date.now();
+  const isAr = options.isAr !== false;
+  const newer = (sessionA.updatedAt || 0) >= (sessionB.updatedAt || 0) ? sessionA : sessionB;
+  const older = newer === sessionA ? sessionB : sessionA;
+
+  // 1. Merge catalog products (prefer newer session metadata/stock/prices)
+  const prodMap = new Map<string, StocktakeCatalogProduct>();
+  for (const p of newer.products || []) {
+    if (p?.key && !prodMap.has(p.key)) {
+      prodMap.set(p.key, p);
+    }
+  }
+  for (const p of older.products || []) {
+    if (p?.key && !prodMap.has(p.key)) {
+      prodMap.set(p.key, p);
+    }
+  }
+  const mergedProducts = Array.from(prodMap.values());
+
+  // 2. Merge sections matching by normalized name
+  const mergedSections: StocktakeSection[] = [];
+  const usedSecIds = new Set<string>();
+  const byNormName = new Map<string, string>();
+  const secMapA = new Map<string, string>();
+  const secMapB = new Map<string, string>();
+
+  for (const sec of sessionA.sections || []) {
+    const norm = normalizeSectionNameKey(sec.name);
+    if (norm && byNormName.has(norm)) {
+      secMapA.set(sec.id, byNormName.get(norm)!);
+      continue;
+    }
+    let nextId = sec.id;
+    if (usedSecIds.has(nextId)) {
+      nextId = `sec_m_a_${mergedSections.length + 1}`;
+    }
+    usedSecIds.add(nextId);
+    if (norm) byNormName.set(norm, nextId);
+    secMapA.set(sec.id, nextId);
+    mergedSections.push({
+      ...sec,
+      id: nextId,
+      order: mergedSections.length + 1,
+    });
+  }
+
+  (sessionB.sections || []).forEach((sec, idx) => {
+    const norm = normalizeSectionNameKey(sec.name);
+    if (norm && byNormName.has(norm)) {
+      secMapB.set(sec.id, byNormName.get(norm)!);
+      return;
+    }
+    let nextId = sec.id;
+    if (usedSecIds.has(nextId)) {
+      nextId = `sec_m_${idx + 1}_${sec.id}`;
+      while (usedSecIds.has(nextId)) {
+        nextId = `${nextId}_x`;
+      }
+    }
+    usedSecIds.add(nextId);
+    if (norm) byNormName.set(norm, nextId);
+    secMapB.set(sec.id, nextId);
+    mergedSections.push({
+      ...sec,
+      id: nextId,
+      order: mergedSections.length + 1,
+    });
+  });
+
+  const finalSections =
+    mergedSections.length > 0 ? mergedSections : createDefaultSections(isAr);
+
+  // 3. Merge records according to selected strategy ('sum' | 'latest')
+  const mergedRecords: Record<string, StocktakeItemRecord> = {};
+  const allKeys = new Set<string>([
+    ...Object.keys(sessionA.records || {}),
+    ...Object.keys(sessionB.records || {}),
+  ]);
+
+  for (const key of allKeys) {
+    const recA = sessionA.records?.[key];
+    const recB = sessionB.records?.[key];
+    const remA = remapSessionRecord(recA, secMapA);
+    const remB = remapSessionRecord(recB, secMapB);
+
+    const secIds = new Set<string>([
+      ...Object.keys(remA.sectionCounts),
+      ...Object.keys(remB.sectionCounts),
+    ]);
+
+    const mergedSectionCounts: Record<string, number> = {};
+    const mergedLockedSections: Record<string, boolean> = {};
+
+    const tsA = recA?.lastCountedAt || sessionA.updatedAt || 0;
+    const tsB = recB?.lastCountedAt || sessionB.updatedAt || 0;
+
+    for (const secId of secIds) {
+      const inA = Object.prototype.hasOwnProperty.call(remA.sectionCounts, secId);
+      const inB = Object.prototype.hasOwnProperty.call(remB.sectionCounts, secId);
+      const qtyA = remA.sectionCounts[secId] || 0;
+      const qtyB = remB.sectionCounts[secId] || 0;
+      const lockA = Boolean(remA.lockedSections[secId]);
+      const lockB = Boolean(remB.lockedSections[secId]);
+
+      if (inA && !inB) {
+        mergedSectionCounts[secId] = qtyA;
+        if (lockA) mergedLockedSections[secId] = true;
+      } else if (inB && !inA) {
+        mergedSectionCounts[secId] = qtyB;
+        if (lockB) mergedLockedSections[secId] = true;
+      } else if (options.mode === 'sum') {
+        mergedSectionCounts[secId] = roundQty(qtyA + qtyB);
+        if (lockA && lockB) mergedLockedSections[secId] = true;
+      } else {
+        // 'latest' mode
+        const pickA = tsA >= tsB;
+        mergedSectionCounts[secId] = pickA ? qtyA : qtyB;
+        if (pickA ? lockA : lockB) mergedLockedSections[secId] = true;
+      }
+    }
+
+    const hasSecLocks = Object.values(mergedLockedSections).some(Boolean);
+    const singleSideLegacyLock =
+      (recA && !recB && !remA.hasExplicitLockMap && recA.locked) ||
+      (recB && !recA && !remB.hasExplicitLockMap && recB.locked);
+    const locked = Boolean(hasSecLocks || singleSideLegacyLock);
+    const explicitlyCounted = Boolean(
+      recA?.explicitlyCounted ||
+        recB?.explicitlyCounted ||
+        Object.values(mergedSectionCounts).some((q) => q > 0)
+    );
+    const lastCountedAt = Math.max(recA?.lastCountedAt || 0, recB?.lastCountedAt || 0) || undefined;
+    const newerRec = tsA >= tsB ? recA : recB;
+    const notes = [recA?.note?.trim(), recB?.note?.trim()].filter(
+      (n, i, arr): n is string => Boolean(n) && arr.indexOf(n) === i
+    );
+
+    mergedRecords[key] = {
+      sectionCounts: mergedSectionCounts,
+      lockedSections: mergedLockedSections,
+      explicitlyCounted,
+      locked,
+      ...(locked ? { lockedAt: Math.max(recA?.lockedAt || 0, recB?.lockedAt || 0) || now } : {}),
+      ...(lastCountedAt ? { lastCountedAt } : {}),
+      ...(newerRec?.lastDevice ? { lastDevice: newerRec.lastDevice } : {}),
+      ...(notes.length ? { note: notes.join(' | ') } : {}),
+    };
+  }
+
+  // 4. Merge & deduplicate scan logs
+  const logMap = new Map<string, StocktakeScanEvent>();
+  for (const ev of [...(sessionA.scanLogs || []), ...(sessionB.scanLogs || [])]) {
+    if (ev?.id && !logMap.has(ev.id)) {
+      logMap.set(ev.id, ev);
+    }
+  }
+  const mergedLogs = Array.from(logMap.values())
+    .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
+    .slice(0, 500);
+
+  const cleanTitle = options.title?.trim();
+
+  return {
+    id: `st_merge_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    title:
+      cleanTitle ||
+      (isAr
+        ? `دمج: ${sessionA.title} + ${sessionB.title}`
+        : `Merged: ${sessionA.title} + ${sessionB.title}`),
+    branchName: newer.branchName,
+    sourceSystem: newer.sourceSystem,
+    currencyCode: newer.currencyCode,
+    status: 'active',
+    lifecycleVersion: 1,
+    statusUpdatedAt: now,
+    startedAt: now,
+    endedAt: null,
+    createdAt: now,
+    updatedAt: now,
+    archivedAt: null,
+    blindCountForPhones: Boolean(newer.blindCountForPhones),
+    sections: finalSections,
+    activeSectionId: finalSections[0].id,
+    products: mergedProducts,
+    records: mergedRecords,
+    scanLogs: mergedLogs,
   };
 }

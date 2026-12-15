@@ -11,7 +11,6 @@ import {
 import { StocktakeComputedItem, StocktakeSession } from '../../types';
 import { extractGtinFromScan } from '../../utils/gs1Parser';
 import { formatCurrency } from '../../utils/currencyManager';
-import { isSectionLocked } from '../../utils/stocktakeEngine';
 import { usePagination } from '../../hooks/usePagination';
 import { Pagination } from '../ui/Pagination';
 
@@ -45,7 +44,7 @@ interface StocktakeItemsTableProps {
   readOnly?: boolean;
   onToggleLock: (productKey: string) => void;
   onLockAllCounted: () => void;
-  onSetItemSectionQty: (productKey: string, sectionId: string, qty: number) => void;
+  onSetItemTotalQty: (productKey: string, totalQty: number) => void;
 }
 
 export const StocktakeItemsTable: React.FC<StocktakeItemsTableProps> = ({
@@ -55,18 +54,38 @@ export const StocktakeItemsTable: React.FC<StocktakeItemsTableProps> = ({
   readOnly = false,
   onToggleLock,
   onLockAllCounted,
-  onSetItemSectionQty,
+  onSetItemTotalQty,
 }) => {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [sectionFilter, setSectionFilter] = useState<string>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [showZeroIgnored, setShowZeroIgnored] = useState<boolean>(false);
+  const [qtyDrafts, setQtyDrafts] = useState<Record<string, string>>({});
 
   const [sortField, setSortField] = useState<SortField>('diffCostValue');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
 
-  const activeSecId = session.activeSectionId || session.sections[0]?.id || '';
+  const commitDraft = (
+    key: string,
+    rawVal: string,
+    currentCountedQty: number,
+    hasBeenCounted: boolean
+  ) => {
+    setQtyDrafts((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    const trimmed = rawVal.trim();
+    if (trimmed === '') return;
+    const parsed = Math.max(0, Number(trimmed));
+    if (!Number.isFinite(parsed)) return;
+    if (!hasBeenCounted || parsed !== currentCountedQty) {
+      onSetItemTotalQty(key, parsed);
+    }
+  };
 
   const fmtMoney = (v: number) => formatCurrency(v, session.currencyCode, isAr ? 'ar' : 'en');
 
@@ -412,11 +431,14 @@ export const StocktakeItemsTable: React.FC<StocktakeItemsTableProps> = ({
               </tr>
             ) : (
               pageItems.map((it) => {
-                const secQty = activeSecId ? Number(it.sectionCounts[activeSecId]) || 0 : 0;
-                const activeSecLocked = activeSecId
-                  ? isSectionLocked(session.records[it.key], activeSecId)
-                  : it.locked;
                 const activeShelvesCount = Object.values(it.sectionCounts).filter((q) => (Number(q) || 0) > 0).length;
+                const draftVal = qtyDrafts[it.key];
+                const inputVal =
+                  draftVal !== undefined
+                    ? draftVal
+                    : it.hasBeenCounted
+                    ? String(it.countedQty)
+                    : '';
                 return (
                   <tr
                     key={it.key}
@@ -445,29 +467,42 @@ export const StocktakeItemsTable: React.FC<StocktakeItemsTableProps> = ({
                       {it.systemStock}
                     </td>
                     <td className="py-2.5 px-2 text-center">
-                      {readOnly || activeSecLocked || !activeSecId ? (
+                      {readOnly || it.locked ? (
                         <span className="font-black text-slate-900 dark:text-white">
                           {it.hasBeenCounted ? it.countedQty : '-'}
                         </span>
                       ) : (
-                        <div className="inline-flex items-center gap-1">
-                          <input
-                            type="number"
-                            step="any"
-                            min={0}
-                            value={secQty}
-                            onChange={(e) =>
-                              onSetItemSectionQty(it.key, activeSecId, Math.max(0, Number(e.target.value) || 0))
+                        <input
+                          type="number"
+                          step="any"
+                          min={0}
+                          value={inputVal}
+                          placeholder="0"
+                          onChange={(e) =>
+                            setQtyDrafts((prev) => ({ ...prev, [it.key]: e.target.value }))
+                          }
+                          onBlur={(e) =>
+                            commitDraft(it.key, e.target.value, it.countedQty, it.hasBeenCounted)
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.currentTarget.blur();
+                            } else if (e.key === 'Escape') {
+                              setQtyDrafts((prev) => {
+                                const next = { ...prev };
+                                delete next[it.key];
+                                return next;
+                              });
+                              e.currentTarget.blur();
                             }
-                            className="w-16 px-1.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-center font-black"
-                            title={isAr ? 'الكمية في الرف النشط' : 'Qty in active shelf'}
-                          />
-                          {it.countedQty !== secQty && (
-                            <span className="text-[10px] font-black text-brand-600" title={isAr ? 'إجمالي كل الأرفف' : 'All shelves total'}>
-                              ({isAr ? 'إجمالي:' : 'Total:'} {it.countedQty})
-                            </span>
-                          )}
-                        </div>
+                          }}
+                          className="w-20 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-center font-black focus:outline-none focus:ring-2 focus:ring-brand-500"
+                          title={
+                            isAr
+                              ? 'تعديل الكمية الكلية للصنف (يستبدل مجموع الأرفف)'
+                              : 'Edit total item quantity (replaces shelf total)'
+                          }
+                        />
                       )}
                     </td>
                     <td className="py-2.5 px-2 text-center font-black">
