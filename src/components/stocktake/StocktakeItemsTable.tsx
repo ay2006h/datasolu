@@ -42,6 +42,7 @@ interface StocktakeItemsTableProps {
   session: StocktakeSession;
   computedItems: StocktakeComputedItem[];
   isAr: boolean;
+  readOnly?: boolean;
   onToggleLock: (productKey: string) => void;
   onLockAllCounted: () => void;
   onSetItemSectionQty: (productKey: string, sectionId: string, qty: number) => void;
@@ -51,6 +52,7 @@ export const StocktakeItemsTable: React.FC<StocktakeItemsTableProps> = ({
   session,
   computedItems,
   isAr,
+  readOnly = false,
   onToggleLock,
   onLockAllCounted,
   onSetItemSectionQty,
@@ -257,6 +259,7 @@ export const StocktakeItemsTable: React.FC<StocktakeItemsTableProps> = ({
           ))}
         </div>
 
+        {!readOnly && (
         <button
           type="button"
           onClick={onLockAllCounted}
@@ -265,6 +268,7 @@ export const StocktakeItemsTable: React.FC<StocktakeItemsTableProps> = ({
           <CheckCircle2 className="w-3.5 h-3.5" />
           <span>{isAr ? 'تثبيت كل الأصناف المعدودة' : 'Lock All Counted'}</span>
         </button>
+        )}
       </div>
 
       {/* Search + Section + Category + Zero-stock toggle */}
@@ -441,7 +445,7 @@ export const StocktakeItemsTable: React.FC<StocktakeItemsTableProps> = ({
                       {it.systemStock}
                     </td>
                     <td className="py-2.5 px-2 text-center">
-                      {activeSecLocked || !activeSecId ? (
+                      {readOnly || activeSecLocked || !activeSecId ? (
                         <span className="font-black text-slate-900 dark:text-white">
                           {it.hasBeenCounted ? it.countedQty : '-'}
                         </span>
@@ -505,8 +509,9 @@ export const StocktakeItemsTable: React.FC<StocktakeItemsTableProps> = ({
                     <td className="py-2.5 px-2 text-center">
                       <button
                         type="button"
+                        disabled={readOnly}
                         onClick={() => onToggleLock(it.key)}
-                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-extrabold border ${
+                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-extrabold border disabled:opacity-50 ${
                           it.locked
                             ? 'bg-amber-500 text-white border-amber-500'
                             : 'bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-600'

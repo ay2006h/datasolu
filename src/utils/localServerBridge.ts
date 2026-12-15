@@ -7,13 +7,15 @@ import {
   Language,
   ProductAnalyticsItem,
   SheetData,
+  StocktakeSession,
+  StocktakeSyncStore,
   UnifiedServerStatus,
   UnifiedServerUpdateInfo,
   WorkbookData,
 } from '../types';
 import { analyzeColumns } from './excelParser';
 
-export const EXPECTED_SERVER_VERSION = '3.6.0';
+export const EXPECTED_SERVER_VERSION = '3.7.0';
 export const EXPECTED_EXTENSION_VERSION = '2.7.0';
 
 const LOCAL_SYNC_ENDPOINTS = ['http://127.0.0.1:8080', 'http://localhost:8080'];
@@ -787,6 +789,197 @@ export async function disconnectStocktakeLanPhone(
     },
     2000
   );
+}
+
+export async function clearStocktakeLanHub(): Promise<{ ok: boolean } | null> {
+  return callLocalSyncEndpoint(
+    '/api/stocktake/clear',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    },
+    2000
+  );
+}
+
+export async function fetchLocalStocktakeStore(
+  options: { metaOnly?: boolean } = {}
+): Promise<{
+  ok: boolean;
+  exists: boolean;
+  updatedAt: number;
+  store: StocktakeSyncStore | null;
+}> {
+  const metaOnly = Boolean(options.metaOnly);
+  const orderedSync = [
+    lastDiscoveredSyncBase,
+    ...LOCAL_SYNC_ENDPOINTS.filter((u) => u !== lastDiscoveredSyncBase),
+  ];
+
+  let reachedAnyServer = false;
+  let serverHasSessionsEndpoint = false;
+
+  for (const base of orderedSync) {
+    try {
+      const res = await fetchWithTimeout(
+        `${base}/api/stocktake/sessions${metaOnly ? '?meta=1' : ''}`,
+        {},
+        metaOnly ? 2500 : 15000
+      );
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.ok) {
+          lastDiscoveredSyncBase = base;
+          reachedAnyServer = true;
+          serverHasSessionsEndpoint = true;
+          if (metaOnly) {
+            return {
+              ok: true,
+              exists: Boolean(data.exists),
+              updatedAt: Number(data.updatedAt) || 0,
+              store: null,
+            };
+          }
+          const rawStore = data.store;
+          if (rawStore && typeof rawStore === 'object' && Array.isArray(rawStore.sessions)) {
+            return {
+              ok: true,
+              exists: true,
+              updatedAt: Number(data.updatedAt || rawStore.updatedAt) || 0,
+              store: {
+                sessions: rawStore.sessions as StocktakeSession[],
+                activeSessionId: rawStore.activeSessionId ? String(rawStore.activeSessionId) : null,
+                deletedIds:
+                  rawStore.deletedIds && typeof rawStore.deletedIds === 'object'
+                    ? (rawStore.deletedIds as Record<string, number>)
+                    : {},
+                updatedAt: Number(rawStore.updatedAt || data.updatedAt) || 0,
+              },
+            };
+          }
+          // Server is online and supports /api/stocktake/sessions, even if empty
+          return {
+            ok: true,
+            exists: false,
+            updatedAt: Number(data.updatedAt) || 0,
+            store: null,
+          };
+        }
+      } else if (res.status !== 404) {
+        reachedAnyServer = true;
+      }
+    } catch {
+      // try next
+    }
+  }
+
+  // Fallback for older local servers (<= 3.6.0) via /api/analytics/state
+  if (!serverHasSessionsEndpoint) {
+    for (const base of orderedSync) {
+      try {
+        const res = await fetchWithTimeout(
+          `${base}/api/analytics/state${metaOnly ? '?meta=1' : ''}`,
+          {},
+          metaOnly ? 2500 : 15000
+        );
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.ok) {
+            lastDiscoveredSyncBase = base;
+            reachedAnyServer = true;
+            if (metaOnly) {
+              return {
+                ok: true,
+                exists: Boolean(data.exists),
+                updatedAt: Number(data.updatedAt) || 0,
+                store: null,
+              };
+            }
+            const state = data.state && typeof data.state === 'object' ? data.state : {};
+            if (state.stocktakeStore && Array.isArray(state.stocktakeStore.sessions)) {
+              const rs = state.stocktakeStore;
+              return {
+                ok: true,
+                exists: true,
+                updatedAt: Number(rs.updatedAt || data.updatedAt) || 0,
+                store: {
+                  sessions: rs.sessions as StocktakeSession[],
+                  activeSessionId: rs.activeSessionId ? String(rs.activeSessionId) : null,
+                  deletedIds:
+                    rs.deletedIds && typeof rs.deletedIds === 'object'
+                      ? (rs.deletedIds as Record<string, number>)
+                      : {},
+                  updatedAt: Number(rs.updatedAt || data.updatedAt) || 0,
+                },
+              };
+            }
+            if (state.stocktakeActiveSession && state.stocktakeActiveSession.id) {
+              const legacySession = state.stocktakeActiveSession as StocktakeSession;
+              return {
+                ok: true,
+                exists: true,
+                updatedAt: Number(state.stocktakeUpdatedAt || legacySession.updatedAt || data.updatedAt) || 0,
+                store: {
+                  sessions: [legacySession],
+                  activeSessionId: legacySession.archivedAt || legacySession.endedAt ? null : legacySession.id,
+                  deletedIds: {},
+                  updatedAt: Number(state.stocktakeUpdatedAt || legacySession.updatedAt || data.updatedAt) || 0,
+                },
+              };
+            }
+            return { ok: true, exists: false, updatedAt: 0, store: null };
+          }
+        }
+      } catch {
+        // try next
+      }
+    }
+  }
+
+  return { ok: reachedAnyServer, exists: false, updatedAt: 0, store: null };
+}
+
+export async function saveLocalStocktakeStore(
+  store: StocktakeSyncStore
+): Promise<{ ok: boolean; updatedAt?: number }> {
+  const orderedSync = [
+    lastDiscoveredSyncBase,
+    ...LOCAL_SYNC_ENDPOINTS.filter((u) => u !== lastDiscoveredSyncBase),
+  ];
+
+  for (const base of orderedSync) {
+    try {
+      const res = await fetchWithTimeout(
+        `${base}/api/stocktake/sessions`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ updatedAt: store.updatedAt, store }),
+        },
+        15000
+      );
+      if (res.ok) {
+        const j = await res.json();
+        lastDiscoveredSyncBase = base;
+        return { ok: Boolean(j?.ok), updatedAt: Number(j?.updatedAt) || store.updatedAt };
+      }
+      if (res.status === 404) {
+        // Fallback for <= v3.6.0 servers
+        const activeSession = store.activeSessionId
+          ? store.sessions.find((s) => s.id === store.activeSessionId) || null
+          : null;
+        return await patchLocalAnalyticsState({
+          stocktakeStore: store,
+          stocktakeActiveSession: activeSession,
+          stocktakeUpdatedAt: store.updatedAt,
+        });
+      }
+    } catch {
+      // try next
+    }
+  }
+  return { ok: false };
 }
 
 export async function fetchLocalAnalyticsState(): Promise<{

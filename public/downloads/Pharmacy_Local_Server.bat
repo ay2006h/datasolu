@@ -14,7 +14,7 @@ $ErrorActionPreference = "Continue"
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
 $serverId = "pharmacy-unified-server"
-$serverVersion = "3.6.0"
+$serverVersion = "3.7.0"
 $syncPort = if ($env:PFS_PORT_SYNC) { [int]$env:PFS_PORT_SYNC } else { 8080 }
 $printPort = if ($env:PFS_PORT_PRINT) { [int]$env:PFS_PORT_PRINT } else { 9123 }
 $lanStocktakePort = if ($env:PFS_PORT_STOCKTAKE_LAN) { [int]$env:PFS_PORT_STOCKTAKE_LAN } else { 8085 }
@@ -292,6 +292,9 @@ $AnalyticsMetaFile = Join-Path $DataDir "analytics_snapshot.meta.json"
 $AnalyticsMetaTmpFile = Join-Path $DataDir "analytics_snapshot.meta.tmp.json"
 $AnalyticsStateFile = Join-Path $DataDir "analytics_state.json"
 $AnalyticsStateTmpFile = Join-Path $DataDir "analytics_state.tmp.json"
+$StocktakeSessionsFile = Join-Path $DataDir "stocktake_sessions.json"
+$StocktakeSessionsTmpFile = Join-Path $DataDir "stocktake_sessions.tmp.json"
+$StocktakeSessionsBackupFile = Join-Path $DataDir "stocktake_sessions.backup.json"
 
 function Get-InstalledPrinters {
     $list = New-Object System.Collections.Generic.List[string]
@@ -506,7 +509,7 @@ public class PharPlusLanHub {
     private static int _port = 8085;
     private static string[] _lanIps = new string[0];
     private static string _stateFile = "";
-    private static string _serverVersion = "3.6.0";
+    private static string _serverVersion = "3.7.0";
 
     private static string _sessionId = "";
     private static string _roomCode = "";
@@ -1082,6 +1085,7 @@ public class PharPlusLanHub {
                     r["catalogVersion"] = _catalogVersion;
                     r["stateVersion"] = _stateVersion;
                     r["blindCount"] = _blindCount;
+                    r["sessionEnded"] = string.IsNullOrEmpty(_sessionId);
                     r["sessionId"] = _sessionId;
                     if (sinceVer == _stateVersion && sinceVer > 0) {
                         r["unchanged"] = true;
@@ -1327,6 +1331,31 @@ public class PharPlusLanHub {
                         ph["revoked"] = true;
                     }
                     return "{\"ok\":true}";
+                }
+            }
+
+            if (method == "POST" && normPath == "/api/stocktake/clear") {
+                lock (_sync) {
+                    _sessionId = "";
+                    _roomCode = "";
+                    _title = "";
+                    _branchName = "";
+                    _catalogSig = "";
+                    _sections.Clear();
+                    _products.Clear();
+                    _records.Clear();
+                    _events.Clear();
+                    _seenEventIds.Clear();
+                    _lookupRequests.Clear();
+                    _lookupResults.Clear();
+                    _catalogVersion++;
+                    _stateVersion++;
+                    SaveStateToDiskLocked();
+                    Dictionary<string, object> r = new Dictionary<string, object>();
+                    r["ok"] = true;
+                    r["cleared"] = true;
+                    r["stateVersion"] = _stateVersion;
+                    return ser.Serialize(r);
                 }
             }
 
@@ -1909,9 +1938,75 @@ function Handle-SyncHttp($ctx) {
                 labelBridge = $true
                 analyticsBridge = $true
                 stocktakeLanBridge = $true
+                stocktakeSessionsBridge = $true
                 printer = $script:selectedPrinter
                 dataDir = $DataDir
             }
+            return
+        }
+
+        if ($path -eq "/api/stocktake/sessions" -and $method -eq "GET") {
+            if ($req.QueryString["meta"] -eq "1") {
+                foreach ($cand in @($StocktakeSessionsFile, $StocktakeSessionsBackupFile)) {
+                    if (Test-Path $cand) {
+                        try {
+                            $head = ""
+                            $fs = [System.IO.File]::OpenRead($cand)
+                            try {
+                                $buf = New-Object byte[] 512
+                                $readLen = $fs.Read($buf, 0, $buf.Length)
+                                if ($readLen -gt 0) { $head = $utf8NoBom.GetString($buf, 0, $readLen) }
+                            } finally { $fs.Dispose() }
+                            $updMatch = [regex]::Match($head, '"updatedAt"\s*:\s*(\d+)')
+                            $updMs = if ($updMatch.Success) { [int64]$updMatch.Groups[1].Value } else { [int64]([DateTimeOffset](Get-Item $cand).LastWriteTimeUtc).ToUnixTimeMilliseconds() }
+                            Send-RawJson $res "{`"ok`":true,`"exists`":true,`"updatedAt`":$updMs}" 200
+                            return
+                        } catch {}
+                    }
+                }
+                Send-RawJson $res "{`"ok`":true,`"exists`":false,`"updatedAt`":0}" 200
+                return
+            }
+
+            $sessionsRaw = $null
+            foreach ($cand in @($StocktakeSessionsFile, $StocktakeSessionsBackupFile)) {
+                if (Test-Path $cand) {
+                    try {
+                        $txt = [System.IO.File]::ReadAllText($cand, $utf8NoBom).Trim()
+                        if ($txt.StartsWith("{") -and $txt.EndsWith("}")) {
+                            $sessionsRaw = $txt
+                            break
+                        }
+                    } catch {}
+                }
+            }
+            if ($null -ne $sessionsRaw) {
+                Send-RawJson $res ("{`"ok`":true,`"exists`":true," + $sessionsRaw.Substring(1)) 200
+            } else {
+                Send-RawJson $res "{`"ok`":true,`"exists`":false,`"updatedAt`":0,`"store`":null}" 200
+            }
+            return
+        }
+
+        if ($path -eq "/api/stocktake/sessions" -and $method -eq "POST") {
+            $trimmed = Read-BodyText $req
+            if ([string]::IsNullOrWhiteSpace($trimmed) -or -not ($trimmed.StartsWith("{") -and $trimmed.EndsWith("}"))) {
+                Send-RawJson $res "{`"ok`":false,`"error`":`"Invalid JSON object payload`"}" 400
+                return
+            }
+            $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            $headSlice = if ($trimmed.Length -gt 512) { $trimmed.Substring(0, 512) } else { $trimmed }
+            $updMatch = [regex]::Match($headSlice, '"updatedAt"\s*:\s*(\d+)')
+            if ($updMatch.Success) {
+                $nowMs = [int64]$updMatch.Groups[1].Value
+                $outJson = $trimmed
+            } else {
+                $outJson = "{`"updatedAt`":$nowMs," + $trimmed.Substring(1)
+            }
+            if (Test-Path $StocktakeSessionsFile) { Copy-Item -Path $StocktakeSessionsFile -Destination $StocktakeSessionsBackupFile -Force -ErrorAction SilentlyContinue }
+            [System.IO.File]::WriteAllText($StocktakeSessionsTmpFile, $outJson, $utf8NoBom)
+            Move-Item -Path $StocktakeSessionsTmpFile -Destination $StocktakeSessionsFile -Force
+            Send-RawJson $res "{`"ok`":true,`"updatedAt`":$nowMs}" 200
             return
         }
 
@@ -2058,14 +2153,36 @@ function Handle-SyncHttp($ctx) {
         }
 
         if ($path -eq "/api/analytics/state" -and $method -eq "GET") {
-            $envData = Read-JsonEnvelope @($AnalyticsStateFile)
-            $existsBool = if ($envData.exists) { "true" } else { "false" }
             if ($req.QueryString["meta"] -eq "1") {
-                Send-RawJson $res "{`"ok`":true,`"exists`":$existsBool,`"updatedAt`":$($envData.updatedAt)}" 200
+                if (Test-Path $AnalyticsStateFile) {
+                    try {
+                        $head = ""
+                        $fs = [System.IO.File]::OpenRead($AnalyticsStateFile)
+                        try {
+                            $buf = New-Object byte[] 512
+                            $readLen = $fs.Read($buf, 0, $buf.Length)
+                            if ($readLen -gt 0) { $head = $utf8NoBom.GetString($buf, 0, $readLen) }
+                        } finally { $fs.Dispose() }
+                        $updMatch = [regex]::Match($head, '"updatedAt"\s*:\s*(\d+)')
+                        $updMs = if ($updMatch.Success) { [int64]$updMatch.Groups[1].Value } else { [int64]([DateTimeOffset](Get-Item $AnalyticsStateFile).LastWriteTimeUtc).ToUnixTimeMilliseconds() }
+                        Send-RawJson $res "{`"ok`":true,`"exists`":true,`"updatedAt`":$updMs}" 200
+                        return
+                    } catch {}
+                }
+                Send-RawJson $res "{`"ok`":true,`"exists`":false,`"updatedAt`":0}" 200
                 return
             }
-            if ($envData.exists -and $envData.rawJson.StartsWith("{")) {
-                Send-RawJson $res ("{`"ok`":true,`"exists`":true," + $envData.rawJson.Substring(1)) 200
+            $stateRaw = $null
+            if (Test-Path $AnalyticsStateFile) {
+                try {
+                    $txt = [System.IO.File]::ReadAllText($AnalyticsStateFile, $utf8NoBom).Trim()
+                    if ($txt.StartsWith("{") -and $txt.EndsWith("}")) {
+                        $stateRaw = $txt
+                    }
+                } catch {}
+            }
+            if ($null -ne $stateRaw) {
+                Send-RawJson $res ("{`"ok`":true,`"exists`":true," + $stateRaw.Substring(1)) 200
             } else {
                 Send-RawJson $res "{`"ok`":true,`"exists`":false,`"updatedAt`":0,`"state`":{}}" 200
             }
@@ -2074,12 +2191,17 @@ function Handle-SyncHttp($ctx) {
 
         if ($path -eq "/api/analytics/state" -and $method -eq "POST") {
             $trimmed = Read-BodyText $req
-            if ([string]::IsNullOrWhiteSpace($trimmed)) {
-                Send-RawJson $res "{`"ok`":false,`"error`":`"Empty body`"}" 400
+            if ([string]::IsNullOrWhiteSpace($trimmed) -or -not ($trimmed.StartsWith("{") -and $trimmed.EndsWith("}"))) {
+                Send-RawJson $res "{`"ok`":false,`"error`":`"Invalid JSON object payload`"}" 400
                 return
             }
             $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-            $outJson = Normalize-EnvelopeJson $trimmed $nowMs
+            $headSlice = if ($trimmed.Length -gt 512) { $trimmed.Substring(0, 512) } else { $trimmed }
+            if ($headSlice -match '^\{\s*"updatedAt"\s*:') {
+                $outJson = $trimmed
+            } else {
+                $outJson = "{`"updatedAt`":$nowMs," + $trimmed.Substring(1)
+            }
             [System.IO.File]::WriteAllText($AnalyticsStateTmpFile, $outJson, $utf8NoBom)
             Move-Item -Path $AnalyticsStateTmpFile -Destination $AnalyticsStateFile -Force
             Send-RawJson $res "{`"ok`":true,`"updatedAt`":$nowMs}" 200

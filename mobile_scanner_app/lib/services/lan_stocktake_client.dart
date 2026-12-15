@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import '../l10n/app_strings.dart';
 import '../models/stocktake_models.dart';
 
 class LanHubException implements Exception {
@@ -17,13 +18,16 @@ class LanHubException implements Exception {
 
 class LanStocktakeClient {
   final ServerConfig config;
+  final AppLangController? langController;
   late final HttpClient _http;
 
-  LanStocktakeClient(this.config) {
+  LanStocktakeClient(this.config, {this.langController}) {
     _http = HttpClient()
       ..connectionTimeout = const Duration(seconds: 3)
       ..idleTimeout = const Duration(seconds: 15);
   }
+
+  AppStrings get _s => AppStrings(langController?.value ?? AppLang.ar);
 
   void dispose() {
     _http.close(force: true);
@@ -45,7 +49,7 @@ class LanStocktakeClient {
       final decoded = jsonDecode(body) as Map<String, dynamic>;
       if (res.statusCode >= 400 || decoded['ok'] == false) {
         throw LanHubException(
-          decoded['error']?.toString() ?? 'خطأ من السيرفر (${res.statusCode})',
+          decoded['error']?.toString() ?? _s.serverErrorStatus(res.statusCode),
           revoked: decoded['revoked'] == true || res.statusCode == 403,
           statusCode: res.statusCode,
         );
@@ -54,11 +58,11 @@ class LanStocktakeClient {
     } on LanHubException {
       rethrow;
     } on SocketException catch (e) {
-      throw LanHubException('تعذر الوصول للسيرفر (${e.message})');
+      throw LanHubException(_s.unreachableServer(e.message));
     } on TimeoutException {
-      throw LanHubException('انتهت مهلة الاتصال بالواي فاي');
+      throw LanHubException(_s.wifiTimeout);
     } catch (e) {
-      throw LanHubException('خطأ اتصال: $e');
+      throw LanHubException(_s.connectionError(e));
     }
   }
 
@@ -79,7 +83,7 @@ class LanStocktakeClient {
       final decoded = jsonDecode(body) as Map<String, dynamic>;
       if (res.statusCode >= 400 || decoded['ok'] == false) {
         throw LanHubException(
-          decoded['error']?.toString() ?? 'خطأ من السيرفر (${res.statusCode})',
+          decoded['error']?.toString() ?? _s.serverErrorStatus(res.statusCode),
           revoked: decoded['revoked'] == true || res.statusCode == 403,
           statusCode: res.statusCode,
         );
@@ -88,11 +92,11 @@ class LanStocktakeClient {
     } on LanHubException {
       rethrow;
     } on SocketException catch (e) {
-      throw LanHubException('تعذر الوصول للسيرفر (${e.message})');
+      throw LanHubException(_s.unreachableServer(e.message));
     } on TimeoutException {
-      throw LanHubException('انتهت مهلة الاتصال بالواي فاي');
+      throw LanHubException(_s.wifiTimeout);
     } catch (e) {
-      throw LanHubException('خطأ اتصال: $e');
+      throw LanHubException(_s.connectionError(e));
     }
   }
 

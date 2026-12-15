@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../l10n/app_strings.dart';
 import '../models/stocktake_models.dart';
 
 class QuantityCommitOutput {
@@ -31,6 +32,8 @@ class QuantitySheet extends StatefulWidget {
   final List<StocktakeSection> allSections;
   final bool blindCount;
   final String currencyCode;
+  final AppStrings strings;
+  final TextDirection textDirection;
   final Future<CatalogProduct?> Function(String rawCode, String parsedCode)?
       onJulebLookup;
 
@@ -45,6 +48,8 @@ class QuantitySheet extends StatefulWidget {
     required this.allSections,
     required this.blindCount,
     required this.currencyCode,
+    required this.strings,
+    required this.textDirection,
     this.onJulebLookup,
   });
 
@@ -62,6 +67,8 @@ class _QuantitySheetState extends State<QuantitySheet> {
   bool _lookingUpJuleb = false;
   String? _lookupMessage;
 
+  AppStrings get s => widget.strings;
+
   @override
   void initState() {
     super.initState();
@@ -71,7 +78,7 @@ class _QuantitySheetState extends State<QuantitySheet> {
     _qtyCtrl = TextEditingController(text: '1')
       ..selection = const TextSelection(baseOffset: 0, extentOffset: 1);
     _customNameCtrl = TextEditingController(
-      text: _product?.name ?? 'صنف غير معرّف (${widget.parsedCode})',
+      text: _product?.name ?? s.unknownItemLabel(widget.parsedCode),
     );
   }
 
@@ -101,7 +108,7 @@ class _QuantitySheetState extends State<QuantitySheet> {
 
   String get _otherShelvesSummary {
     if (widget.record == null) return '';
-    final secNames = {for (final s in widget.allSections) s.id: s.name};
+    final secNames = {for (final sec in widget.allSections) sec.id: sec.name};
     final parts = <String>[];
     widget.record!.sectionCounts.forEach((sid, qty) {
       if (sid != widget.section.id && qty > 0) {
@@ -134,17 +141,17 @@ class _QuantitySheetState extends State<QuantitySheet> {
         setState(() {
           _product = found;
           _customNameCtrl.text = found.name;
-          _lookupMessage = 'تم جلب بيانات الصنف من جوليب بنجاح';
+          _lookupMessage = s.julebFoundSuccess;
         });
       } else {
         setState(() {
-          _lookupMessage = 'غير موجود في جوليب — يمكنك تسجيله كصنف غير معرّف';
+          _lookupMessage = s.julebNotFound;
         });
       }
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _lookupMessage = 'تعذر البحث في جوليب ($e)';
+        _lookupMessage = s.julebLookupFailed(e);
       });
     } finally {
       if (mounted) setState(() => _lookingUpJuleb = false);
@@ -177,7 +184,7 @@ class _QuantitySheetState extends State<QuantitySheet> {
     final blocked = _isLocked && !_allowUnlock;
 
     return Directionality(
-      textDirection: TextDirection.rtl,
+      textDirection: widget.textDirection,
       child: Padding(
         padding: EdgeInsets.only(bottom: bottomInset),
         child: SingleChildScrollView(
@@ -208,7 +215,7 @@ class _QuantitySheetState extends State<QuantitySheet> {
                           runSpacing: 4,
                           children: [
                             _tagBadge(
-                              'الرف: ${widget.section.name}',
+                              s.shelfTag(widget.section.name),
                               const Color(0xFFDBEAFE),
                               const Color(0xFF1D4ED8),
                             ),
@@ -220,7 +227,7 @@ class _QuantitySheetState extends State<QuantitySheet> {
                               ),
                             if (_product == null)
                               _tagBadge(
-                                'غير موجود بالكتالوج',
+                                s.notInCatalogBadge,
                                 const Color(0xFFF3E8FF),
                                 const Color(0xFF6B21A8),
                               ),
@@ -228,7 +235,7 @@ class _QuantitySheetState extends State<QuantitySheet> {
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          _product?.name ?? 'صنف جديد غير معرّف',
+                          _product?.name ?? s.newUnknownItemTitle,
                           style: const TextStyle(
                             fontSize: 17,
                             fontWeight: FontWeight.w900,
@@ -236,7 +243,10 @@ class _QuantitySheetState extends State<QuantitySheet> {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          'الباركود: ${widget.parsedCode}${_product != null ? ' • ${_product!.category}' : ''}',
+                          s.barcodeCategorySubtitle(
+                            widget.parsedCode,
+                            _product?.category,
+                          ),
                           style: TextStyle(
                             fontSize: 12,
                             color: Colors.grey.shade600,
@@ -256,9 +266,9 @@ class _QuantitySheetState extends State<QuantitySheet> {
               if (_product == null) ...[
                 TextField(
                   controller: _customNameCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'اسم الصنف غير المعرّف',
-                    border: OutlineInputBorder(),
+                  decoration: InputDecoration(
+                    labelText: s.customItemNameLabel,
+                    border: const OutlineInputBorder(),
                     isDense: true,
                   ),
                 ),
@@ -274,9 +284,7 @@ class _QuantitySheetState extends State<QuantitySheet> {
                           )
                         : const Icon(Icons.search),
                     label: Text(
-                      _lookingUpJuleb
-                          ? 'جاري البحث في جوليب...'
-                          : 'بحث في جوليب عبر الكمبيوتر',
+                      _lookingUpJuleb ? s.searchingJuleb : s.searchJulebViaPc,
                     ),
                   ),
                 if (_lookupMessage != null)
@@ -301,7 +309,7 @@ class _QuantitySheetState extends State<QuantitySheet> {
                 children: [
                   Expanded(
                     child: _statBox(
-                      'المعدود بالرف',
+                      s.shelfCountedStat,
                       fmtQty(_currentSectionQty),
                       Colors.blue.shade50,
                       Colors.blue.shade800,
@@ -310,7 +318,7 @@ class _QuantitySheetState extends State<QuantitySheet> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: _statBox(
-                      'باقي الأرفف',
+                      s.otherShelvesStat,
                       fmtQty(_otherShelvesQty),
                       Colors.grey.shade100,
                       Colors.grey.shade900,
@@ -320,7 +328,7 @@ class _QuantitySheetState extends State<QuantitySheet> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: _statBox(
-                        'رصيد جوليب',
+                        s.systemStockStat,
                         fmtQty(sysStock),
                         Colors.indigo.shade50,
                         Colors.indigo.shade800,
@@ -333,7 +341,7 @@ class _QuantitySheetState extends State<QuantitySheet> {
               if (_otherShelvesSummary.isNotEmpty) ...[
                 const SizedBox(height: 6),
                 Text(
-                  'تفصيل الأرفف الأخرى: $_otherShelvesSummary',
+                  s.otherShelvesDetail(_otherShelvesSummary),
                   style: TextStyle(fontSize: 11, color: Colors.grey.shade700),
                 ),
               ],
@@ -353,10 +361,10 @@ class _QuantitySheetState extends State<QuantitySheet> {
                     children: [
                       Icon(Icons.lock, color: Colors.amber.shade800, size: 18),
                       const SizedBox(width: 8),
-                      const Expanded(
+                      Expanded(
                         child: Text(
-                          'الصنف مثبّت في هذا الرف',
-                          style: TextStyle(
+                          s.lockedInShelfWarning,
+                          style: const TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.bold,
                           ),
@@ -366,27 +374,27 @@ class _QuantitySheetState extends State<QuantitySheet> {
                         value: _allowUnlock,
                         onChanged: (v) => setState(() => _allowUnlock = v),
                       ),
-                      const Text('فك التثبيت', style: TextStyle(fontSize: 11)),
+                      Text(s.unlockSwitchLabel, style: const TextStyle(fontSize: 11)),
                     ],
                   ),
                 ),
 
               // Mode Toggle: Set vs Add
               SegmentedButton<String>(
-                segments: const [
+                segments: [
                   ButtonSegment(
                     value: 'set',
-                    label: Text('تعيين العدد (=)'),
-                    icon: Icon(Icons.edit, size: 16),
+                    label: Text(s.modeSetLabel),
+                    icon: const Icon(Icons.edit, size: 16),
                   ),
                   ButtonSegment(
                     value: 'add',
-                    label: Text('إضافة للكمية (+)'),
-                    icon: Icon(Icons.add_circle_outline, size: 16),
+                    label: Text(s.modeAddLabel),
+                    icon: const Icon(Icons.add_circle_outline, size: 16),
                   ),
                 ],
                 selected: {_mode},
-                onSelectionChanged: (s) => setState(() => _mode = s.first),
+                onSelectionChanged: (sel) => setState(() => _mode = sel.first),
               ),
               const SizedBox(height: 12),
 
@@ -412,8 +420,8 @@ class _QuantitySheetState extends State<QuantitySheet> {
                       ),
                       decoration: InputDecoration(
                         labelText: _mode == 'add'
-                            ? 'الكمية المضافة (+)'
-                            : 'العدد الإجمالي بالرف',
+                            ? s.addedQtyFieldLabel
+                            : s.totalShelfQtyFieldLabel,
                         border: const OutlineInputBorder(),
                         contentPadding: const EdgeInsets.symmetric(
                           horizontal: 12,
@@ -443,20 +451,22 @@ class _QuantitySheetState extends State<QuantitySheet> {
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text(
-                      'الإجمالي بكل الأرفف بعد الحفظ: ${fmtQty(projectedTotal)}',
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w900,
+                    Flexible(
+                      child: Text(
+                        s.projectedGrandTotal(fmtQty(projectedTotal)),
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w900,
+                        ),
                       ),
                     ),
                     if (!widget.blindCount)
                       Text(
                         projectedDiff == 0
-                            ? 'مطابق'
+                            ? s.diffExact
                             : projectedDiff > 0
-                                ? '+${fmtQty(projectedDiff)} زيادة'
-                                : '${fmtQty(projectedDiff)} نقص',
+                                ? s.diffSurplus(fmtQty(projectedDiff))
+                                : s.diffShortage(fmtQty(projectedDiff)),
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w900,
@@ -477,9 +487,9 @@ class _QuantitySheetState extends State<QuantitySheet> {
                 value: _lockOnSave,
                 onChanged: (v) => setState(() => _lockOnSave = v),
                 contentPadding: EdgeInsets.zero,
-                title: const Text(
-                  'تثبيت الكمية في هذا الرف تلقائياً',
-                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
+                title: Text(
+                  s.autoLockSwitch,
+                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
                 ),
               ),
               const SizedBox(height: 8),
@@ -492,7 +502,7 @@ class _QuantitySheetState extends State<QuantitySheet> {
                 ),
                 icon: Icon(_lockOnSave ? Icons.lock : Icons.check_circle),
                 label: Text(
-                  _lockOnSave ? 'حفظ وتثبيت الكمية' : 'حفظ الكمية',
+                  _lockOnSave ? s.saveAndLockBtn : s.saveBtn,
                   style: const TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w900,

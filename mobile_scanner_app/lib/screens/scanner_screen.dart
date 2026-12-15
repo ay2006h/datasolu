@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../l10n/app_strings.dart';
 import '../models/stocktake_models.dart';
 import '../services/lan_stocktake_client.dart';
 import '../utils/gs1_parser.dart';
@@ -15,12 +16,14 @@ class ScannerScreen extends StatefulWidget {
   final ServerConfig config;
   final LanStocktakeClient client;
   final StocktakeSessionBootstrap initialBootstrap;
+  final AppLangController langController;
 
   const ScannerScreen({
     super.key,
     required this.config,
     required this.client,
     required this.initialBootstrap,
+    required this.langController,
   });
 
   @override
@@ -53,9 +56,11 @@ class _ScannerScreenState extends State<ScannerScreen> {
   bool _lanOnline = true;
   bool _flushing = false;
   bool _refreshingCatalog = false;
+  bool _sessionClosedDialogShown = false;
   Timer? _pollTimer;
 
   String get _queueKey => 'pharplus_queue_${widget.initialBootstrap.sessionId}';
+  AppStrings get _s => AppStrings(widget.langController.value);
 
   @override
   void initState() {
@@ -94,14 +99,14 @@ class _ScannerScreenState extends State<ScannerScreen> {
     _stateVersion = b.stateVersion;
     _sections = List<StocktakeSection>.from(b.sections);
     if (_sections.isEmpty) {
-      _sections.add(const StocktakeSection(id: 'sec_1', name: 'رف 1'));
+      _sections.add(StocktakeSection(id: 'sec_1', name: _s.defaultShelfName));
     }
     _products = List<CatalogProduct>.from(b.products);
     _records = Map<String, ProductRecord>.from(b.records);
     _barcodeIndex = buildCatalogBarcodeIndex(_products);
 
     if (preserveSelection) {
-      final keep = _sections.where((s) => s.id == _selectedSection.id);
+      final keep = _sections.where((sec) => sec.id == _selectedSection.id);
       _selectedSection = keep.isNotEmpty ? keep.first : _sections.first;
     } else {
       _selectedSection = _sections.first;
@@ -134,6 +139,31 @@ class _ScannerScreenState extends State<ScannerScreen> {
     await prefs.setString(_queueKey, encoded);
   }
 
+  Future<void> _handleSessionEnded() async {
+    if (_sessionClosedDialogShown || !mounted) return;
+    _sessionClosedDialogShown = true;
+    _pollTimer?.cancel();
+    final s = _s;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => Directionality(
+        textDirection: widget.langController.value.textDirection,
+        child: AlertDialog(
+          title: Text(s.sessionEndedTitle),
+          content: Text(s.sessionEndedBody),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: Text(s.okBtn),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (mounted) Navigator.of(context).pop();
+  }
+
   Future<void> _pollAndFlush() async {
     await _flushQueue();
     try {
@@ -143,6 +173,11 @@ class _ScannerScreenState extends State<ScannerScreen> {
         sectionName: _selectedSection.name,
       );
       if (!mounted) return;
+
+      if (st['sessionEnded'] == true) {
+        await _handleSessionEnded();
+        return;
+      }
 
       final serverCatVer = (st['catalogVersion'] as num?)?.toInt() ?? _catalogVersion;
       if (serverCatVer != _catalogVersion && !_refreshingCatalog) {
@@ -174,7 +209,6 @@ class _ScannerScreenState extends State<ScannerScreen> {
             final keep = _sections.where((s) => s.id == _selectedSection.id);
             _selectedSection = keep.isNotEmpty ? keep.first : _sections.first;
           }
-          // Preserve un-flushed optimistic local edits
           for (final q in _pendingQueue) {
             if (q.productKey != null) {
               newRecs.putIfAbsent(
@@ -192,18 +226,19 @@ class _ScannerScreenState extends State<ScannerScreen> {
       if (!mounted) return;
       if (e.revoked) {
         _pollTimer?.cancel();
+        final s = _s;
         await showDialog<void>(
           context: context,
           barrierDismissible: false,
           builder: (ctx) => Directionality(
-            textDirection: TextDirection.rtl,
+            textDirection: widget.langController.value.textDirection,
             child: AlertDialog(
-              title: const Text('تم فصل الهاتف'),
-              content: const Text('تم فصل هذا الجهاز من الكمبيوتر.'),
+              title: Text(s.disconnectedTitle),
+              content: Text(s.disconnectedBody),
               actions: [
                 FilledButton(
                   onPressed: () => Navigator.of(ctx).pop(),
-                  child: const Text('حسناً'),
+                  child: Text(s.okBtn),
                 ),
               ],
             ),
@@ -231,6 +266,12 @@ class _ScannerScreenState extends State<ScannerScreen> {
         _lanOnline = true;
         _applyBootstrap(fresh);
       });
+    } on LanHubException catch (e) {
+      if (e.statusCode == 404) {
+        await _handleSessionEnded();
+      } else if (mounted) {
+        setState(() => _lanOnline = false);
+      }
     } catch (_) {
       if (mounted) setState(() => _lanOnline = false);
     } finally {
@@ -310,6 +351,8 @@ class _ScannerScreenState extends State<ScannerScreen> {
 
       if (!mounted) return;
       final rec = prod != null ? _records[prod.key] : null;
+      final activeStrings = _s;
+      final activeDir = widget.langController.value.textDirection;
 
       final result = await showModalBottomSheet<QuantityCommitOutput>(
         context: context,
@@ -328,6 +371,8 @@ class _ScannerScreenState extends State<ScannerScreen> {
           allSections: _sections,
           blindCount: _blindCount,
           currencyCode: _currencyCode,
+          strings: activeStrings,
+          textDirection: activeDir,
           onJulebLookup: (raw, parsed) async {
             final res = await widget.client.requestJulebLookup(
               rawCode: raw,
@@ -340,7 +385,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
               name: (res['productName'] ?? parsed).toString(),
               code: '',
               barcode: parsed,
-              category: (res['category'] ?? 'عام').toString(),
+              category: (res['category'] ?? 'General').toString(),
               salePrice: (res['salePrice'] as num?)?.toDouble() ?? 0,
               costPrice: (res['costPrice'] as num?)?.toDouble() ?? 0,
               systemStock: (res['systemStock'] as num?)?.toDouble() ?? 0,
@@ -375,7 +420,6 @@ class _ScannerScreenState extends State<ScannerScreen> {
           createdAt: DateTime.now().millisecondsSinceEpoch,
         );
 
-        // Apply optimistic local update immediately in RAM
         double newSecQty = result.qty;
         double newTotalQty = result.qty;
         if (effectiveProd != null) {
@@ -409,7 +453,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
               productName: effectiveProd?.name ??
                   (result.customName?.isNotEmpty == true
                       ? result.customName!
-                      : 'صنف غير معرّف ($parsedCode)'),
+                      : _s.unknownItemLabel(parsedCode)),
               parsedCode: parsedCode,
               sectionName: _selectedSection.name,
               sectionQty: newSecQty,
@@ -435,28 +479,29 @@ class _ScannerScreenState extends State<ScannerScreen> {
 
   Future<void> _showNewSectionDialog() async {
     final ctrl = TextEditingController();
+    final s = _s;
     final name = await showDialog<String>(
       context: context,
       builder: (ctx) => Directionality(
-        textDirection: TextDirection.rtl,
+        textDirection: widget.langController.value.textDirection,
         child: AlertDialog(
-          title: const Text('إضافة رف / قسم جديد'),
+          title: Text(s.addShelfDialogTitle),
           content: TextField(
             controller: ctrl,
             autofocus: true,
-            decoration: const InputDecoration(
-              labelText: 'اسم الرف (مثال: رف 5 - أطفال)',
-              border: OutlineInputBorder(),
+            decoration: InputDecoration(
+              labelText: s.shelfNameHint,
+              border: const OutlineInputBorder(),
             ),
           ),
           actions: [
             TextButton(
               onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text('إلغاء'),
+              child: Text(s.cancelBtn),
             ),
             FilledButton(
               onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
-              child: const Text('إضافة'),
+              child: Text(s.addBtn),
             ),
           ],
         ),
@@ -469,7 +514,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
       final created = await widget.client.createSection(name);
       if (!mounted) return;
       setState(() {
-        if (!_sections.any((s) => s.id == created.id)) {
+        if (!_sections.any((sec) => sec.id == created.id)) {
           _sections.add(created);
         }
         _selectedSection = created;
@@ -477,7 +522,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('تعذر إضافة الرف: $e')),
+        SnackBar(content: Text(s.addShelfError(e))),
       );
     }
   }
@@ -494,404 +539,458 @@ class _ScannerScreenState extends State<ScannerScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final q = _searchQuery.trim().toLowerCase();
-    final searchResults = q.isEmpty
-        ? const <CatalogProduct>[]
-        : _products
-            .where((p) =>
-                p.name.toLowerCase().contains(q) ||
-                p.barcode.toLowerCase().contains(q) ||
-                p.gtin.toLowerCase().contains(q) ||
-                p.code.toLowerCase().contains(q))
-            .take(15)
-            .toList();
+    return ValueListenableBuilder<AppLang>(
+      valueListenable: widget.langController,
+      builder: (_, lang, _) {
+        final s = AppStrings(lang);
+        final q = _searchQuery.trim().toLowerCase();
+        final searchResults = q.isEmpty
+            ? const <CatalogProduct>[]
+            : _products
+                .where((p) =>
+                    p.name.toLowerCase().contains(q) ||
+                    p.barcode.toLowerCase().contains(q) ||
+                    p.gtin.toLowerCase().contains(q) ||
+                    p.code.toLowerCase().contains(q))
+                .take(15)
+                .toList();
 
-    return Directionality(
-      textDirection: TextDirection.rtl,
-      child: Scaffold(
-        backgroundColor: const Color(0xFFF1F5F9),
-        appBar: AppBar(
-          backgroundColor: const Color(0xFF0F172A),
-          foregroundColor: Colors.white,
-          titleSpacing: 8,
-          title: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                _title,
-                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w900),
-                overflow: TextOverflow.ellipsis,
-              ),
-              Row(
+        return Directionality(
+          textDirection: lang.textDirection,
+          child: Scaffold(
+            backgroundColor: const Color(0xFFF1F5F9),
+            appBar: AppBar(
+              backgroundColor: const Color(0xFF0F172A),
+              foregroundColor: Colors.white,
+              titleSpacing: 8,
+              title: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Container(
-                    width: 8,
-                    height: 8,
-                    decoration: BoxDecoration(
-                      color: _lanOnline
-                          ? const Color(0xFF10B981)
-                          : Colors.amber,
-                      shape: BoxShape.circle,
-                    ),
-                  ),
-                  const SizedBox(width: 5),
                   Text(
-                    _lanOnline
-                        ? 'متصل Wi-Fi • $_branchName (${_products.length} صنف)'
-                        : 'إعادة الاتصال بالواي فاي...',
-                    style: const TextStyle(fontSize: 11, color: Colors.white70),
+                    _title,
+                    style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w900),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  Row(
+                    children: [
+                      Container(
+                        width: 8,
+                        height: 8,
+                        decoration: BoxDecoration(
+                          color: _lanOnline
+                              ? const Color(0xFF10B981)
+                              : Colors.amber,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Flexible(
+                        child: Text(
+                          _lanOnline
+                              ? s.wifiOnlineStatus(_branchName, _products.length)
+                              : s.wifiReconnecting,
+                          style: const TextStyle(fontSize: 11, color: Colors.white70),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
-            ],
-          ),
-          actions: [
-            if (_pendingQueue.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 4),
-                child: Chip(
-                  label: Text('${_pendingQueue.length} معلق'),
-                  backgroundColor: Colors.amber,
-                  labelStyle: const TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w900,
-                    color: Colors.black,
+              actions: [
+                if (_pendingQueue.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: Chip(
+                      label: Text(s.pendingCountLabel(_pendingQueue.length)),
+                      backgroundColor: Colors.amber,
+                      labelStyle: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w900,
+                        color: Colors.black,
+                      ),
+                    ),
+                  ),
+                PopupMenuButton<AppLang>(
+                  tooltip: s.changeLanguageTooltip,
+                  icon: const Icon(Icons.translate),
+                  onSelected: (next) => widget.langController.setLang(next),
+                  itemBuilder: (_) => AppLang.values
+                      .map(
+                        (item) => PopupMenuItem<AppLang>(
+                          value: item,
+                          child: Row(
+                            children: [
+                              if (item == lang)
+                                const Icon(Icons.check,
+                                    size: 16, color: Color(0xFF1D4ED8))
+                              else
+                                const SizedBox(width: 16),
+                              const SizedBox(width: 8),
+                              Text(
+                                item.nativeName,
+                                style: const TextStyle(fontWeight: FontWeight.bold),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                      .toList(),
+                ),
+                IconButton(
+                  tooltip: s.refreshCatalogTooltip,
+                  onPressed: _refreshingCatalog ? null : _reloadBootstrap,
+                  icon: _refreshingCatalog
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(Icons.sync),
+                ),
+              ],
+            ),
+            body: Column(
+              children: [
+                // Shelf Selector Bar
+                Container(
+                  color: Colors.white,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  child: Row(
+                    children: [
+                      Text(
+                        s.shelfLabel,
+                        style: const TextStyle(
+                            fontWeight: FontWeight.w900, fontSize: 13),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: DropdownButtonFormField<String>(
+                          key: ValueKey(_selectedSection.id),
+                          initialValue: _selectedSection.id,
+                          isDense: true,
+                          decoration: const InputDecoration(
+                            border: OutlineInputBorder(),
+                            contentPadding:
+                                EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                          ),
+                          items: _sections
+                              .map(
+                                (sec) => DropdownMenuItem(
+                                  value: sec.id,
+                                  child: Text(
+                                    sec.name,
+                                    style: const TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                              )
+                              .toList(),
+                          onChanged: (val) {
+                            if (val == null) return;
+                            final found = _sections.firstWhere(
+                              (sec) => sec.id == val,
+                              orElse: () => _selectedSection,
+                            );
+                            setState(() => _selectedSection = found);
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      OutlinedButton.icon(
+                        onPressed: _showNewSectionDialog,
+                        icon: const Icon(Icons.create_new_folder_outlined,
+                            size: 18),
+                        label: Text(s.newShelfBtn),
+                      ),
+                    ],
                   ),
                 ),
-              ),
-            IconButton(
-              tooltip: 'تحديث الكتالوج',
-              onPressed: _refreshingCatalog ? null : _reloadBootstrap,
-              icon: _refreshingCatalog
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: Colors.white,
+
+                // Native ML Kit Camera Scanner Box
+                SizedBox(
+                  height: 240,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      MobileScanner(
+                        controller: _scannerCtrl,
+                        onDetect: (capture) {
+                          if (_handlingScan || _cameraPaused) return;
+                          for (final bc in capture.barcodes) {
+                            final raw = bc.rawValue;
+                            if (raw != null && raw.trim().isNotEmpty) {
+                              _openQuantityForCode(raw);
+                              return;
+                            }
+                          }
+                        },
                       ),
-                    )
-                  : const Icon(Icons.sync),
-            ),
-          ],
-        ),
-        body: Column(
-          children: [
-            // Shelf Selector Bar
-            Container(
-              color: Colors.white,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              child: Row(
-                children: [
-                  const Text(
-                    'الرف:',
-                    style: TextStyle(fontWeight: FontWeight.w900, fontSize: 13),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: DropdownButtonFormField<String>(
-                      key: ValueKey(_selectedSection.id),
-                      initialValue: _selectedSection.id,
-                      isDense: true,
-                      decoration: const InputDecoration(
-                        border: OutlineInputBorder(),
-                        contentPadding:
-                            EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                      IgnorePointer(
+                        child: Center(
+                          child: Container(
+                            width: 240,
+                            height: 120,
+                            decoration: BoxDecoration(
+                              border: Border.all(
+                                color: const Color(0xFF38BDF8),
+                                width: 2.5,
+                              ),
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                          ),
+                        ),
                       ),
-                      items: _sections
-                          .map(
-                            (s) => DropdownMenuItem(
-                              value: s.id,
-                              child: Text(
-                                s.name,
-                                style: const TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.bold,
+                      Positioned(
+                        bottom: 10,
+                        left: 12,
+                        right: 12,
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Row(
+                              children: [
+                                ValueListenableBuilder<MobileScannerState>(
+                                  valueListenable: _scannerCtrl,
+                                  builder: (_, st, _) {
+                                    final torchOn =
+                                        st.torchState == TorchState.on;
+                                    return IconButton.filled(
+                                      style: IconButton.styleFrom(
+                                        backgroundColor: torchOn
+                                            ? Colors.amber
+                                            : Colors.black54,
+                                      ),
+                                      onPressed: () =>
+                                          _scannerCtrl.toggleTorch(),
+                                      icon: Icon(
+                                        torchOn
+                                            ? Icons.flash_on
+                                            : Icons.flash_off,
+                                        color: torchOn
+                                            ? Colors.black
+                                            : Colors.white,
+                                      ),
+                                    );
+                                  },
                                 ),
+                                const SizedBox(width: 6),
+                                ActionChip(
+                                  backgroundColor: Colors.black54,
+                                  label: Text(
+                                    _zoomLevel == 0.0
+                                        ? '1x'
+                                        : _zoomLevel == 0.4
+                                            ? '2x'
+                                            : '3x',
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                  onPressed: _cycleZoom,
+                                ),
+                              ],
+                            ),
+                            IconButton.filled(
+                              style: IconButton.styleFrom(
+                                backgroundColor:
+                                    _cameraPaused ? Colors.green : Colors.black54,
+                              ),
+                              onPressed: () async {
+                                if (_cameraPaused) {
+                                  setState(() => _cameraPaused = false);
+                                  await _scannerCtrl.start();
+                                } else {
+                                  setState(() => _cameraPaused = true);
+                                  await _scannerCtrl.stop();
+                                }
+                              },
+                              icon: Icon(
+                                _cameraPaused ? Icons.play_arrow : Icons.pause,
+                                color: Colors.white,
                               ),
                             ),
-                          )
-                          .toList(),
-                      onChanged: (val) {
-                        if (val == null) return;
-                        final found = _sections.firstWhere(
-                          (s) => s.id == val,
-                          orElse: () => _selectedSection,
-                        );
-                        setState(() => _selectedSection = found);
-                      },
-                    ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 8),
-                  OutlinedButton.icon(
-                    onPressed: _showNewSectionDialog,
-                    icon: const Icon(Icons.create_new_folder_outlined, size: 18),
-                    label: const Text('رف جديد'),
-                  ),
-                ],
-              ),
-            ),
+                ),
 
-            // Native ML Kit Camera Scanner Box
-            SizedBox(
-              height: 240,
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  MobileScanner(
-                    controller: _scannerCtrl,
-                    onDetect: (capture) {
-                      if (_handlingScan || _cameraPaused) return;
-                      for (final bc in capture.barcodes) {
-                        final raw = bc.rawValue;
-                        if (raw != null && raw.trim().isNotEmpty) {
-                          _openQuantityForCode(raw);
-                          return;
-                        }
+                // Search / Manual Input Bar
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+                  child: TextField(
+                    controller: _searchCtrl,
+                    decoration: InputDecoration(
+                      hintText: s.searchHint,
+                      prefixIcon: const Icon(Icons.search),
+                      suffixIcon: _searchQuery.isNotEmpty
+                          ? IconButton(
+                              icon: const Icon(Icons.clear),
+                              onPressed: () {
+                                _searchCtrl.clear();
+                                setState(() => _searchQuery = '');
+                              },
+                            )
+                          : null,
+                      filled: true,
+                      fillColor: Colors.white,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      isDense: true,
+                    ),
+                    onChanged: (v) => setState(() => _searchQuery = v),
+                    onSubmitted: (v) {
+                      if (v.trim().isNotEmpty) {
+                        _openQuantityForCode(v.trim());
                       }
                     },
                   ),
-                  // Center target reticle
-                  IgnorePointer(
-                    child: Center(
-                      child: Container(
-                        width: 240,
-                        height: 120,
-                        decoration: BoxDecoration(
-                          border: Border.all(
-                            color: const Color(0xFF38BDF8),
-                            width: 2.5,
-                          ),
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                      ),
-                    ),
-                  ),
-                  // Camera Controls Overlay
-                  Positioned(
-                    bottom: 10,
-                    left: 12,
-                    right: 12,
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Row(
-                          children: [
-                            ValueListenableBuilder<MobileScannerState>(
-                              valueListenable: _scannerCtrl,
-                              builder: (_, st, _) {
-                                final torchOn =
-                                    st.torchState == TorchState.on;
-                                return IconButton.filled(
-                                  style: IconButton.styleFrom(
-                                    backgroundColor: torchOn
-                                        ? Colors.amber
-                                        : Colors.black54,
+                ),
+
+                // Search Results OR Recent Scans List
+                Expanded(
+                  child: _searchQuery.trim().isNotEmpty
+                      ? ListView.separated(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          itemCount: searchResults.length,
+                          separatorBuilder: (_, _) => const Divider(height: 1),
+                          itemBuilder: (_, i) {
+                            final p = searchResults[i];
+                            final rec = _records[p.key];
+                            final secQty =
+                                rec?.sectionQty(_selectedSection.id) ?? 0;
+                            final totQty = rec?.totalCountedQty ?? 0;
+                            return ListTile(
+                              tileColor: Colors.white,
+                              title: Text(
+                                p.name,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 13,
+                                ),
+                              ),
+                              subtitle: Text(
+                                s.searchItemSubtitle(
+                                  p.barcode.isNotEmpty ? p.barcode : p.code,
+                                  fmtQty(secQty),
+                                  fmtQty(totQty),
+                                ),
+                                style: const TextStyle(fontSize: 11),
+                              ),
+                              trailing:
+                                  const Icon(Icons.arrow_forward_ios, size: 14),
+                              onTap: () => _openQuantityForCode(
+                                p.gtin.isNotEmpty ? p.gtin : p.barcode,
+                                directProduct: p,
+                              ),
+                            );
+                          },
+                        )
+                      : _history.isEmpty
+                          ? Center(
+                              child: Padding(
+                                padding: const EdgeInsets.all(16),
+                                child: Text(
+                                  s.emptyHistoryPrompt,
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    color: Colors.grey.shade600,
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.bold,
                                   ),
-                                  onPressed: () => _scannerCtrl.toggleTorch(),
-                                  icon: Icon(
-                                    torchOn
-                                        ? Icons.flash_on
-                                        : Icons.flash_off,
-                                    color: torchOn ? Colors.black : Colors.white,
+                                ),
+                              ),
+                            )
+                          : ListView.separated(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 4,
+                              ),
+                              itemCount: _history.length,
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(height: 6),
+                              itemBuilder: (_, i) {
+                                final h = _history[i];
+                                return Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 10,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.white,
+                                    borderRadius: BorderRadius.circular(12),
+                                    border:
+                                        Border.all(color: Colors.grey.shade200),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        h.locked
+                                            ? Icons.lock
+                                            : Icons.inventory_2_outlined,
+                                        size: 18,
+                                        color: h.locked
+                                            ? Colors.amber.shade700
+                                            : const Color(0xFF1D4ED8),
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              h.productName,
+                                              style: const TextStyle(
+                                                fontWeight: FontWeight.w900,
+                                                fontSize: 13,
+                                              ),
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
+                                            Text(
+                                              s.historySubtitle(
+                                                h.sectionName,
+                                                fmtQty(h.sectionQty),
+                                                fmtQty(h.totalQty),
+                                              ),
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                color: Colors.grey.shade700,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                      Icon(
+                                        h.synced
+                                            ? Icons.cloud_done
+                                            : Icons.cloud_upload_outlined,
+                                        size: 18,
+                                        color: h.synced
+                                            ? const Color(0xFF10B981)
+                                            : Colors.amber.shade700,
+                                      ),
+                                    ],
                                   ),
                                 );
                               },
                             ),
-                            const SizedBox(width: 6),
-                            ActionChip(
-                              backgroundColor: Colors.black54,
-                              label: Text(
-                                _zoomLevel == 0.0
-                                    ? '1x'
-                                    : _zoomLevel == 0.4
-                                        ? '2x'
-                                        : '3x',
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                              onPressed: _cycleZoom,
-                            ),
-                          ],
-                        ),
-                        IconButton.filled(
-                          style: IconButton.styleFrom(
-                            backgroundColor:
-                                _cameraPaused ? Colors.green : Colors.black54,
-                          ),
-                          onPressed: () async {
-                            if (_cameraPaused) {
-                              setState(() => _cameraPaused = false);
-                              await _scannerCtrl.start();
-                            } else {
-                              setState(() => _cameraPaused = true);
-                              await _scannerCtrl.stop();
-                            }
-                          },
-                          icon: Icon(
-                            _cameraPaused ? Icons.play_arrow : Icons.pause,
-                            color: Colors.white,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-
-            // Search / Manual Input Bar (0ms local catalog lookup)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
-              child: TextField(
-                controller: _searchCtrl,
-                decoration: InputDecoration(
-                  hintText: 'ابحث باسم الصنف أو الباركود...',
-                  prefixIcon: const Icon(Icons.search),
-                  suffixIcon: _searchQuery.isNotEmpty
-                      ? IconButton(
-                          icon: const Icon(Icons.clear),
-                          onPressed: () {
-                            _searchCtrl.clear();
-                            setState(() => _searchQuery = '');
-                          },
-                        )
-                      : null,
-                  filled: true,
-                  fillColor: Colors.white,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  isDense: true,
                 ),
-                onChanged: (v) => setState(() => _searchQuery = v),
-                onSubmitted: (v) {
-                  if (v.trim().isNotEmpty) {
-                    _openQuantityForCode(v.trim());
-                  }
-                },
-              ),
+              ],
             ),
-
-            // Search Results OR Recent Scans List
-            Expanded(
-              child: _searchQuery.trim().isNotEmpty
-                  ? ListView.separated(
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      itemCount: searchResults.length,
-                      separatorBuilder: (_, _) => const Divider(height: 1),
-                      itemBuilder: (_, i) {
-                        final p = searchResults[i];
-                        final rec = _records[p.key];
-                        final secQty = rec?.sectionQty(_selectedSection.id) ?? 0;
-                        final totQty = rec?.totalCountedQty ?? 0;
-                        return ListTile(
-                          tileColor: Colors.white,
-                          title: Text(
-                            p.name,
-                            style: const TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 13,
-                            ),
-                          ),
-                          subtitle: Text(
-                            '${p.barcode.isNotEmpty ? p.barcode : p.code} • بالرف: ${fmtQty(secQty)} • الكل: ${fmtQty(totQty)}',
-                            style: const TextStyle(fontSize: 11),
-                          ),
-                          trailing: const Icon(Icons.arrow_forward_ios, size: 14),
-                          onTap: () => _openQuantityForCode(
-                            p.gtin.isNotEmpty ? p.gtin : p.barcode,
-                            directProduct: p,
-                          ),
-                        );
-                      },
-                    )
-                  : _history.isEmpty
-                      ? Center(
-                          child: Text(
-                            'امسح باركود الدواء بالكاميرا لفتح نافذة العدد فوراً',
-                            style: TextStyle(
-                              color: Colors.grey.shade600,
-                              fontSize: 13,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        )
-                      : ListView.separated(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 4,
-                          ),
-                          itemCount: _history.length,
-                          separatorBuilder: (_, _) => const SizedBox(height: 6),
-                          itemBuilder: (_, i) {
-                            final h = _history[i];
-                            return Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 10,
-                              ),
-                              decoration: BoxDecoration(
-                                color: Colors.white,
-                                borderRadius: BorderRadius.circular(12),
-                                border: Border.all(color: Colors.grey.shade200),
-                              ),
-                              child: Row(
-                                children: [
-                                  Icon(
-                                    h.locked
-                                        ? Icons.lock
-                                        : Icons.inventory_2_outlined,
-                                    size: 18,
-                                    color: h.locked
-                                        ? Colors.amber.shade700
-                                        : const Color(0xFF1D4ED8),
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          h.productName,
-                                          style: const TextStyle(
-                                            fontWeight: FontWeight.w900,
-                                            fontSize: 13,
-                                          ),
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                        ),
-                                        Text(
-                                          '${h.sectionName} • بالرف: ${fmtQty(h.sectionQty)} • الكل: ${fmtQty(h.totalQty)}',
-                                          style: TextStyle(
-                                            fontSize: 11,
-                                            color: Colors.grey.shade700,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  Icon(
-                                    h.synced
-                                        ? Icons.cloud_done
-                                        : Icons.cloud_upload_outlined,
-                                    size: 18,
-                                    color: h.synced
-                                        ? const Color(0xFF10B981)
-                                        : Colors.amber.shade700,
-                                  ),
-                                ],
-                              ),
-                            );
-                          },
-                        ),
-            ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 }

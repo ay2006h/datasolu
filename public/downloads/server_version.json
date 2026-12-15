@@ -1,13 +1,13 @@
 {
   "serverId": "pharmacy-unified-server",
-  "latestVersion": "3.6.0",
+  "latestVersion": "3.7.0",
   "minVersion": "3.4.0",
   "latestExtensionVersion": "2.7.0",
-  "androidApkVersion": "1.0.0",
+  "androidApkVersion": "1.1.0",
   "androidApkUrl": "https://data.ahesolu.com/downloads/PharPlus_Scanner.apk",
-  "releasedAt": "2026-12-14",
+  "releasedAt": "2026-12-15",
   "downloadUrl": "https://data.ahesolu.com/downloads/Pharmacy_Local_Server.bat",
   "mirrorDownloadUrl": "https://deposit-rust-three.vercel.app/downloads/Pharmacy_Local_Server.bat",
   "extensionDownloadUrl": "https://data.ahesolu.com/downloads/Juleb_POS_Extension.zip",
-  "changelog": "السيرفر الموحّد v3.6.0 (مركز جرد الواي فاي المحلي على منفذ 8085 لربط تطبيق PharPlus Scanner للأندرويد بدون إنترنت وبسرعة فائقة) + تطبيق الأندرويد v1.0.0"
+  "changelog": "السيرفر الموحّد v3.7.0 (مزامنة الجرد الكاملة عبر جميع المتصفحات ومنع رجوع الجرد المؤرشف أو المحذوف + إصلاح حفظ الملفات الكبيرة) + تطبيق الأندرويد v1.1.0 (العربية والإنجليزية والبنغالية)"
 }

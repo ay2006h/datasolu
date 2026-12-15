@@ -1,6 +1,6 @@
-export const APP_VERSION = 'v4.0.0';
-export const APP_VERSION_NUMBER = '4.0.0';
-export const APP_LAST_UPDATED = '2026-12-14';
+export const APP_VERSION = 'v4.1.0';
+export const APP_VERSION_NUMBER = '4.1.0';
+export const APP_LAST_UPDATED = '2026-12-15';
 
 export interface VersionChangelogItem {
   version: string;
@@ -12,6 +12,24 @@ export interface VersionChangelogItem {
 }
 
 export const VERSION_CHANGELOG: VersionChangelogItem[] = [
+  {
+    version: 'v4.1.0',
+    date: '2026-12-15',
+    titleAr: 'مزامنة الجرد بين كل المتصفحات + بداية/نهاية وحذف الجرد + دعم العربية والإنجليزية والبنغالية في الأندرويد',
+    titleEn: 'Cross-Browser Stocktake Sync, Explicit Start/End/Delete Lifecycle & AR/EN/BN Android Scanner',
+    highlightsAr: [
+      'إصلاح حفظ واسترجاع جميع جلسات الجرد عبر السيرفر المحلي الموحّد (v3.7.0) ليظهر الجرد لحظياً في أي متصفح آخر وإصلاح حد الـ 2MB في PowerShell.',
+      'منع عودة الجرد المؤرشف أو المنتهي للعمل مرة أخرى، وإضافة تاريخ ووقت بداية ونهاية الجرد مع أزرار «إنهاء الجرد» و«أرشفة» و«حذف نهائي» لأي جلسة.',
+      'إضافة اختيار اللغة (العربية / English / বাংলা البنغالية) في تطبيق الأندرويد PharPlus Scanner v1.1.0 مع إشعار فوري عند انتهاء الجرد.',
+      'تحديث إعدادات Vercel (منع كاش index.html وإعادة توجيه المسارات) وإضافة ErrorBoundary لثبات التحميل على مختلف المتصفحات.',
+    ],
+    highlightsEn: [
+      'Fixed cross-browser stocktake persistence via Unified Local Server v3.7.0 (/api/stocktake/sessions) and bypassed PowerShell 2MB ConvertFrom-Json limit.',
+      'Enforced one-way stocktake lifecycle (Active -> Ended -> Archived) with explicit start/end timestamps, read-only archive mode, and permanent deletion across browsers.',
+      'Added Arabic, English, and Bengali (বাংলা) language switching to PharPlus Scanner Android app v1.1.0.',
+      'Hardened Vercel headers/rewrites and Vite ES2020 target + root ErrorBoundary for reliable loading across browsers.',
+    ],
+  },
   {
     version: 'v4.0.0',
     date: '2026-12-14',

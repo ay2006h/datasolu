@@ -29,6 +29,7 @@ interface StocktakeSectionsAndScanProps {
   session: StocktakeSession;
   computedItems: StocktakeComputedItem[];
   isAr: boolean;
+  readOnly?: boolean;
   onSelectSection: (sectionId: string) => void;
   onAddSection: (name: string) => void;
   onBatchAddSections: (prefix: string, start: number, count: number) => void;
@@ -72,6 +73,7 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
   session,
   computedItems,
   isAr,
+  readOnly = false,
   onSelectSection,
   onAddSection,
   onBatchAddSections,
@@ -185,6 +187,7 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
             </h2>
           </div>
 
+          {!readOnly && (
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center gap-1.5">
               <input
@@ -234,6 +237,7 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
               </button>
             )}
           </div>
+          )}
         </div>
 
         {showBatchModal && (
@@ -331,6 +335,7 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
                         {secCount}
                       </span>
                     </button>
+                    {!readOnly && (
                     <button
                       type="button"
                       onClick={() => {
@@ -342,7 +347,8 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
                     >
                       <Edit3 className="w-3 h-3" />
                     </button>
-                    {session.sections.length > 1 && (
+                    )}
+                    {!readOnly && session.sections.length > 1 && (
                       <button
                         type="button"
                         onClick={() => {
@@ -371,6 +377,7 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
       </div>
 
       {/* Scanner Bar + Manual Search */}
+      {!readOnly && (
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {/* GS1 Barcode Scanner Input */}
         <form
@@ -536,6 +543,7 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
           )}
         </div>
       </div>
+      )}
 
       {/* Items in Active Shelf */}
       <div className="rounded-2xl bg-white dark:bg-slate-800/95 border border-slate-200 dark:border-slate-700 p-4 shadow-xs space-y-3">
@@ -593,7 +601,7 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
                         <div className="flex items-center justify-center gap-1">
                           <button
                             type="button"
-                            disabled={secLocked || !activeSec}
+                            disabled={readOnly || secLocked || !activeSec}
                             onClick={() => activeSec && onSetItemSectionQty(it.key, activeSec.id, Math.max(0, secQty - 1))}
                             className="p-1 rounded-lg bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 disabled:opacity-40"
                           >
@@ -603,7 +611,7 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
                             type="number"
                             step="any"
                             min={0}
-                            disabled={secLocked || !activeSec}
+                            disabled={readOnly || secLocked || !activeSec}
                             value={secQty}
                             onChange={(e) =>
                               activeSec && onSetItemSectionQty(it.key, activeSec.id, Math.max(0, Number(e.target.value) || 0))
@@ -612,7 +620,7 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
                           />
                           <button
                             type="button"
-                            disabled={secLocked || !activeSec}
+                            disabled={readOnly || secLocked || !activeSec}
                             onClick={() => activeSec && onSetItemSectionQty(it.key, activeSec.id, secQty + 1)}
                             className="p-1 rounded-lg bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 disabled:opacity-40"
                           >
@@ -649,8 +657,9 @@ export const StocktakeSectionsAndScan: React.FC<StocktakeSectionsAndScanProps> =
                       <td className="py-2.5 px-2 text-center">
                         <button
                           type="button"
+                          disabled={readOnly}
                           onClick={() => activeSec && onToggleLock(it.key, activeSec.id)}
-                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-extrabold border ${
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-extrabold border disabled:opacity-50 ${
                             secLocked
                               ? 'bg-amber-500 text-white border-amber-500'
                               : 'bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-600'

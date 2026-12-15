@@ -601,6 +601,9 @@ export interface StocktakeSession {
   branchName: string;
   sourceSystem: 'juleb' | 'estock' | 'excel';
   currencyCode: string;
+  status?: 'active' | 'ended' | 'archived';
+  startedAt?: number;
+  endedAt?: number | null;
   createdAt: number;
   updatedAt: number;
   archivedAt?: number | null;
@@ -610,6 +613,13 @@ export interface StocktakeSession {
   products: StocktakeCatalogProduct[];
   records: Record<string, StocktakeItemRecord>;
   scanLogs: StocktakeScanEvent[];
+}
+
+export interface StocktakeSyncStore {
+  sessions: StocktakeSession[];
+  activeSessionId: string | null;
+  deletedIds: Record<string, number>;
+  updatedAt: number;
 }
 
 export type StocktakeStatus =

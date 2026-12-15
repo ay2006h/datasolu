@@ -1,24 +1,34 @@
 import 'package:flutter/material.dart';
+import 'l10n/app_strings.dart';
 import 'screens/connect_screen.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const PharPlusScannerApp());
+  final langController = AppLangController();
+  await langController.load();
+  runApp(PharPlusScannerApp(langController: langController));
 }
 
 class PharPlusScannerApp extends StatelessWidget {
-  const PharPlusScannerApp({super.key});
+  final AppLangController langController;
+
+  const PharPlusScannerApp({super.key, required this.langController});
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'PharPlus Scanner',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF1D4ED8)),
-        useMaterial3: true,
-      ),
-      home: const ConnectScreen(),
+    return ValueListenableBuilder<AppLang>(
+      valueListenable: langController,
+      builder: (_, lang, _) {
+        return MaterialApp(
+          title: 'PharPlus Scanner',
+          debugShowCheckedModeBanner: false,
+          theme: ThemeData(
+            colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF1D4ED8)),
+            useMaterial3: true,
+          ),
+          home: ConnectScreen(langController: langController),
+        );
+      },
     );
   }
 }

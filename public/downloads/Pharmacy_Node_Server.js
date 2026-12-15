@@ -29,6 +29,9 @@ const ANALYTICS_META_FILE = path.join(DATA_DIR, "analytics_snapshot.meta.json");
 const ANALYTICS_META_TMP_FILE = path.join(DATA_DIR, "analytics_snapshot.meta.tmp.json");
 const ANALYTICS_STATE_FILE = path.join(DATA_DIR, "analytics_state.json");
 const ANALYTICS_STATE_TMP_FILE = path.join(DATA_DIR, "analytics_state.tmp.json");
+const STOCKTAKE_SESSIONS_FILE = path.join(DATA_DIR, "stocktake_sessions.json");
+const STOCKTAKE_SESSIONS_TMP_FILE = path.join(DATA_DIR, "stocktake_sessions.tmp.json");
+const STOCKTAKE_SESSIONS_BACKUP_FILE = path.join(DATA_DIR, "stocktake_sessions.backup.json");
 const STOCKTAKE_HUB_FILE = path.join(DATA_DIR, "stocktake_lan_hub.json");
 const STOCKTAKE_HUB_TMP_FILE = path.join(DATA_DIR, "stocktake_lan_hub.tmp.json");
 
@@ -364,8 +367,37 @@ function readAnalyticsStateEnvelope() {
 function writeAnalyticsStateEnvelope(payload) {
     const updatedAt = Date.now();
     const out = { updatedAt, state: payload && payload.state ? payload.state : (payload || {}) };
-    fs.writeFileSync(ANALYTICS_STATE_TMP_FILE, JSON.stringify(out, null, 2), "utf8");
+    fs.writeFileSync(ANALYTICS_STATE_TMP_FILE, JSON.stringify(out), "utf8");
     fs.renameSync(ANALYTICS_STATE_TMP_FILE, ANALYTICS_STATE_FILE);
+    return updatedAt;
+}
+
+function readStocktakeSessionsEnvelope() {
+    for (const candidate of [STOCKTAKE_SESSIONS_FILE, STOCKTAKE_SESSIONS_BACKUP_FILE]) {
+        if (!fs.existsSync(candidate)) continue;
+        try {
+            const parsed = JSON.parse(fs.readFileSync(candidate, "utf8"));
+            if (parsed && typeof parsed === "object") {
+                return {
+                    exists: true,
+                    updatedAt: Number(parsed.updatedAt) || Math.round(fs.statSync(candidate).mtimeMs),
+                    store: parsed.store !== undefined ? parsed.store : parsed
+                };
+            }
+        } catch (_) {}
+    }
+    return { exists: false, updatedAt: 0, store: null };
+}
+
+function writeStocktakeSessionsEnvelope(payload) {
+    const store = payload && payload.store !== undefined ? payload.store : (payload || null);
+    const updatedAt = Number(payload && payload.updatedAt) || Number(store && store.updatedAt) || Date.now();
+    const out = { updatedAt, store };
+    if (fs.existsSync(STOCKTAKE_SESSIONS_FILE)) {
+        try { fs.copyFileSync(STOCKTAKE_SESSIONS_FILE, STOCKTAKE_SESSIONS_BACKUP_FILE); } catch (_) {}
+    }
+    fs.writeFileSync(STOCKTAKE_SESSIONS_TMP_FILE, JSON.stringify(out), "utf8");
+    fs.renameSync(STOCKTAKE_SESSIONS_TMP_FILE, STOCKTAKE_SESSIONS_FILE);
     return updatedAt;
 }
 
@@ -404,7 +436,7 @@ const server = http.createServer((req, res) => {
     const pathname = decodeURIComponent(parsedUrl.pathname);
 
     if (pathname === "/api/ping" && req.method === "GET") {
-        sendJson(req, res, 200, { ok: true, serverId: "pharmacy-unified-server", version: "3.6.0", unified: true, port: PORT, syncPort: PORT, lanPort: PORT, lanIps: getLanIpv4s(), posBridge: true, labelBridge: true, analyticsBridge: true, stocktakeLanBridge: true });
+        sendJson(req, res, 200, { ok: true, serverId: "pharmacy-unified-server", version: "3.7.0", unified: true, port: PORT, syncPort: PORT, lanPort: PORT, lanIps: getLanIpv4s(), posBridge: true, labelBridge: true, analyticsBridge: true, stocktakeLanBridge: true, stocktakeSessionsBridge: true });
         return;
     }
 
@@ -412,7 +444,7 @@ const server = http.createServer((req, res) => {
         sendJson(req, res, 200, {
             ok: true,
             serverId: "pharmacy-unified-server",
-            version: "3.6.0",
+            version: "3.7.0",
             unified: true,
             stocktakeLanBridge: true,
             lanPort: PORT,
@@ -550,6 +582,7 @@ const server = http.createServer((req, res) => {
                 ok: true,
                 unchanged: true,
                 sessionId: stocktakeHub.sessionId,
+                sessionEnded: !stocktakeHub.sessionId,
                 catalogVersion: stocktakeHub.catalogVersion,
                 stateVersion: stocktakeHub.stateVersion,
                 blindCount: stocktakeHub.blindCount,
@@ -560,11 +593,54 @@ const server = http.createServer((req, res) => {
             ok: true,
             unchanged: false,
             sessionId: stocktakeHub.sessionId,
+            sessionEnded: !stocktakeHub.sessionId,
             catalogVersion: stocktakeHub.catalogVersion,
             stateVersion: stocktakeHub.stateVersion,
             blindCount: stocktakeHub.blindCount,
             sections: stocktakeHub.sections,
             records: stocktakeHub.records,
+        });
+        return;
+    }
+
+    if (pathname === "/api/stocktake/clear" && req.method === "POST") {
+        stocktakeHub.sessionId = "";
+        stocktakeHub.roomCode = "";
+        stocktakeHub.title = "";
+        stocktakeHub.branchName = "";
+        stocktakeHub.catalogSig = "";
+        stocktakeHub.sections = [];
+        stocktakeHub.products = [];
+        stocktakeHub.records = {};
+        stocktakeHub.events = [];
+        stocktakeHub.seenEventIds.clear();
+        stocktakeHub.lookupRequests.clear();
+        stocktakeHub.lookupResults.clear();
+        stocktakeHub.catalogVersion += 1;
+        stocktakeHub.stateVersion += 1;
+        saveStocktakeHubSnapshot();
+        sendJson(req, res, 200, { ok: true, cleared: true, stateVersion: stocktakeHub.stateVersion });
+        return;
+    }
+
+    if (pathname === "/api/stocktake/sessions" && req.method === "GET") {
+        const env = readStocktakeSessionsEnvelope();
+        if (parsedUrl.searchParams.get("meta") === "1") {
+            sendJson(req, res, 200, { ok: true, exists: env.exists, updatedAt: env.updatedAt });
+            return;
+        }
+        sendJson(req, res, 200, { ok: true, ...env });
+        return;
+    }
+
+    if (pathname === "/api/stocktake/sessions" && req.method === "POST") {
+        readJsonBody(req, (err, payload, status) => {
+            if (err || !payload || typeof payload !== "object") {
+                sendJson(req, res, status === 413 ? 413 : 400, { ok: false, error: err ? err.message : "Invalid JSON body" });
+                return;
+            }
+            const updatedAt = writeStocktakeSessionsEnvelope(payload);
+            sendJson(req, res, 200, { ok: true, updatedAt });
         });
         return;
     }

@@ -57,6 +57,22 @@ export function buildCatalogFromSnapshot(
   }));
 }
 
+export function getStocktakeSessionStatus(
+  session: StocktakeSession
+): 'active' | 'ended' | 'archived' {
+  if (session.status === 'archived' || Boolean(session.archivedAt)) return 'archived';
+  if (session.status === 'ended' || Boolean(session.endedAt)) return 'ended';
+  return 'active';
+}
+
+export function isSessionActive(session: StocktakeSession): boolean {
+  return getStocktakeSessionStatus(session) === 'active';
+}
+
+export function isSessionReadOnly(session: StocktakeSession): boolean {
+  return !isSessionActive(session);
+}
+
 export function createStocktakeSessionFromSnapshot(
   snapshot: BranchAnalyticsSnapshot,
   options: {
@@ -86,6 +102,9 @@ export function createStocktakeSessionFromSnapshot(
     branchName,
     sourceSystem: snapshot.sourceSystem === 'estock' ? 'estock' : 'juleb',
     currencyCode: detectedCurrency,
+    status: 'active',
+    startedAt: now,
+    endedAt: null,
     createdAt: now,
     updatedAt: now,
     archivedAt: null,
@@ -179,6 +198,9 @@ export function createStocktakeSessionFromWorkbook(
     branchName: workbook.fileName,
     sourceSystem: 'excel',
     currencyCode: options.currencyCode || 'SAR',
+    status: 'active',
+    startedAt: now,
+    endedAt: null,
     createdAt: now,
     updatedAt: now,
     archivedAt: null,

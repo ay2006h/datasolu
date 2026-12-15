@@ -14,12 +14,18 @@ import {
   FolderOpen,
   Download,
   X,
+  StopCircle,
+  Play,
+  Clock,
+  Server,
+  ArrowLeft,
 } from 'lucide-react';
 import {
   BranchAnalyticsSnapshot,
   StocktakeCatalogProduct,
   StocktakeConnectedPhone,
   StocktakeSession,
+  StocktakeSyncStore,
 } from '../../types';
 import {
   addCatalogProductAndCount,
@@ -32,7 +38,10 @@ import {
   createStocktakeSessionFromSnapshot,
   createStocktakeSessionFromWorkbook,
   deleteSectionFromSession,
+  getStocktakeSessionStatus,
   isSectionLocked,
+  isSessionActive,
+  isSessionReadOnly,
   lockAllCountedInSession,
   refreshSessionCatalogFromSnapshot,
   renameSectionInSession,
@@ -41,18 +50,18 @@ import {
   toggleItemLockInSession,
 } from '../../utils/stocktakeEngine';
 import {
-  deleteStocktakeSession,
+  checkLocalStocktakeStoreMeta,
   exportStocktakeSessionJson,
-  getActiveStocktakeSessionId,
-  loadAllStocktakeSessions,
-  saveStocktakeSession,
-  setActiveStocktakeSessionId,
-  tryRestoreStocktakeFromLocalServer,
+  loadLocalStocktakeStore,
+  normalizeSessionLifecycle,
+  pushStocktakeStoreToLocalServer,
+  syncStocktakeStoreWithLocalServer,
 } from '../../utils/stocktakeStorage';
 import { buildCatalogBarcodeIndex, matchCodeInBarcodeIndex } from '../../utils/gs1Parser';
 import { exportStocktakeToExcel } from '../../utils/stocktakeExcelExporter';
 import { generateRoomCode, StocktakePeerHost } from '../../utils/stocktakePeerSync';
 import {
+  clearStocktakeLanHub,
   disconnectStocktakeLanPhone,
   lookupBarcodeInJuleb,
   pollStocktakeLanEvents,
@@ -96,8 +105,11 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
 
   const [sessions, setSessions] = useState<StocktakeSession[]>([]);
   const [activeSessionId, setActiveSessionIdState] = useState<string | null>(null);
+  const [viewingSessionId, setViewingSessionId] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [showArchiveModal, setShowArchiveModal] = useState(false);
+  const [localServerOnline, setLocalServerOnline] = useState(false);
+  const [manualSyncingServer, setManualSyncingServer] = useState(false);
 
   // PeerJS Host State
   const [roomCode, setRoomCode] = useState<string>(() => generateRoomCode());
@@ -113,6 +125,11 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
 
   const hostRef = useRef<StocktakePeerHost | null>(null);
   const activeSessionRef = useRef<StocktakeSession | null>(null);
+  const sessionsRef = useRef<StocktakeSession[]>([]);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const deletedIdsRef = useRef<Record<string, number>>({});
+  const storeUpdatedAtRef = useRef<number>(0);
+  const lastServerMetaAtRef = useRef<number>(0);
   const extensionReadyRef = useRef<boolean>(extensionReady);
   const lastPushedCatalogSigRef = useRef<string>('');
   const lastLanSeqRef = useRef<number>(0);
@@ -128,79 +145,182 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
     roomCodeRef.current = roomCode;
   }, [roomCode]);
 
-  const activeSession = useMemo(
-    () => sessions.find((s) => s.id === activeSessionId) || null,
-    [sessions, activeSessionId]
-  );
+  const activeSession = useMemo(() => {
+    if (!activeSessionId) return null;
+    const found = sessions.find((s) => s.id === activeSessionId) || null;
+    return found && isSessionActive(found) ? found : null;
+  }, [sessions, activeSessionId]);
+
+  const displayedSession = useMemo(() => {
+    if (activeSession) return activeSession;
+    if (viewingSessionId) return sessions.find((s) => s.id === viewingSessionId) || null;
+    return null;
+  }, [activeSession, viewingSessionId, sessions]);
+
+  const isReadOnly = displayedSession ? isSessionReadOnly(displayedSession) : true;
+
+  useEffect(() => {
+    sessionsRef.current = sessions;
+  }, [sessions]);
+
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId;
+  }, [activeSessionId]);
 
   useEffect(() => {
     activeSessionRef.current = activeSession;
   }, [activeSession]);
 
-  // Initial load from IndexedDB (+ fallback from Local Server)
+  const applyStoreState = useCallback((store: StocktakeSyncStore) => {
+    const normalized = (store.sessions || [])
+      .filter((s) => !store.deletedIds?.[s.id])
+      .map(normalizeSessionLifecycle);
+    const validActive = store.activeSessionId
+      ? normalized.find((s) => s.id === store.activeSessionId && isSessionActive(s))
+      : null;
+
+    sessionsRef.current = normalized;
+    activeSessionIdRef.current = validActive ? validActive.id : null;
+    activeSessionRef.current = validActive || null;
+    deletedIdsRef.current = store.deletedIds || {};
+    storeUpdatedAtRef.current = store.updatedAt || Date.now();
+
+    setSessions(normalized);
+    setActiveSessionIdState(validActive ? validActive.id : null);
+    setViewingSessionId((prev) =>
+      prev && normalized.some((s) => s.id === prev) ? prev : null
+    );
+  }, []);
+
+  const persistStore = useCallback(
+    (
+      nextSessions: StocktakeSession[],
+      nextActiveId: string | null,
+      nextDeletedIds: Record<string, number>,
+      immediate = false
+    ) => {
+      const now = Date.now();
+      const validActive = nextActiveId
+        ? nextSessions.find((s) => s.id === nextActiveId && isSessionActive(s))?.id || null
+        : null;
+      const store: StocktakeSyncStore = {
+        sessions: nextSessions,
+        activeSessionId: validActive,
+        deletedIds: nextDeletedIds,
+        updatedAt: now,
+      };
+      sessionsRef.current = nextSessions;
+      activeSessionIdRef.current = validActive;
+      deletedIdsRef.current = nextDeletedIds;
+      storeUpdatedAtRef.current = now;
+      if (immediate) {
+        lastServerMetaAtRef.current = now;
+      }
+      pushStocktakeStoreToLocalServer(store, { immediate }).then((ok) => {
+        if (ok && immediate) setLocalServerOnline(true);
+      });
+    },
+    []
+  );
+
+  // Initial load from IndexedDB + ALWAYS sync with Local Server so any browser sees all sessions
   useEffect(() => {
+    if (joinRoomCode) {
+      setLoaded(true);
+      return;
+    }
     let cancelled = false;
     (async () => {
-      let all = await loadAllStocktakeSessions();
-      let savedId = await getActiveStocktakeSessionId();
-
-      if (all.length === 0) {
-        const restored = await tryRestoreStocktakeFromLocalServer();
-        if (restored) {
-          all = [restored];
-          savedId = restored.id;
-          await saveStocktakeSession(restored);
-          await setActiveStocktakeSessionId(restored.id);
-        }
-      }
-
+      const localStore = await loadLocalStocktakeStore();
       if (cancelled) return;
-      setSessions(all);
-      const chosen =
-        (savedId && all.find((s) => s.id === savedId)) ||
-        all.find((s) => !s.archivedAt) ||
-        all[0] ||
-        null;
-      setActiveSessionIdState(chosen ? chosen.id : null);
+      applyStoreState(localStore);
+
+      const syncRes = await syncStocktakeStoreWithLocalServer(localStore);
+      if (cancelled) return;
+      setLocalServerOnline(syncRes.serverOnline);
+      if (syncRes.serverOnline) {
+        lastServerMetaAtRef.current = syncRes.store.updatedAt || Date.now();
+        applyStoreState(syncRes.store);
+      }
       setLoaded(true);
     })();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [joinRoomCode, applyStoreState]);
 
-  // Auto-create initial stocktake session once liveSnapshot arrives if none exists
+  // Background cross-browser sync poll (every 4s)
   useEffect(() => {
-    if (!loaded || sessions.length > 0 || !liveSnapshot || !liveSnapshot.products?.length) return;
-    const created = createStocktakeSessionFromSnapshot(liveSnapshot, { isAr });
-    setSessions([created]);
-    setActiveSessionIdState(created.id);
-    saveStocktakeSession(created);
-    setActiveStocktakeSessionId(created.id);
-  }, [loaded, sessions.length, liveSnapshot, isAr]);
+    if (!loaded || joinRoomCode) return;
+    let cancelled = false;
+    const interval = setInterval(async () => {
+      if (cancelled) return;
+      const meta = await checkLocalStocktakeStoreMeta();
+      if (cancelled) return;
+      setLocalServerOnline(meta.ok);
+      if (!meta.ok) return;
+      if (meta.updatedAt > lastServerMetaAtRef.current && meta.updatedAt > storeUpdatedAtRef.current) {
+        lastServerMetaAtRef.current = meta.updatedAt;
+        const syncRes = await syncStocktakeStoreWithLocalServer({
+          sessions: sessionsRef.current,
+          activeSessionId: activeSessionIdRef.current,
+          deletedIds: deletedIdsRef.current,
+          updatedAt: storeUpdatedAtRef.current,
+        });
+        if (!cancelled && syncRes.changed) {
+          applyStoreState(syncRes.store);
+        }
+      }
+    }, 4000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [loaded, joinRoomCode, applyStoreState]);
+
+  const handleManualServerSync = async () => {
+    setManualSyncingServer(true);
+    try {
+      const syncRes = await syncStocktakeStoreWithLocalServer({
+        sessions: sessionsRef.current,
+        activeSessionId: activeSessionIdRef.current,
+        deletedIds: deletedIdsRef.current,
+        updatedAt: storeUpdatedAtRef.current,
+      });
+      setLocalServerOnline(syncRes.serverOnline);
+      if (syncRes.serverOnline) {
+        lastServerMetaAtRef.current = syncRes.store.updatedAt || Date.now();
+        applyStoreState(syncRes.store);
+      }
+    } finally {
+      setManualSyncingServer(false);
+    }
+  };
 
   const updateActiveSession = useCallback(
     (updater: (prev: StocktakeSession) => StocktakeSession): StocktakeSession | null => {
       const current = activeSessionRef.current;
-      if (!current) return null;
-      const next = updater(current);
+      if (!current || isSessionReadOnly(current)) return null;
+      const next = normalizeSessionLifecycle(updater(current));
+      if (isSessionReadOnly(next)) return null;
       activeSessionRef.current = next;
-      saveStocktakeSession(next);
-      setSessions((prevList) => prevList.map((s) => (s.id === next.id ? next : s)));
+      const nextList = sessionsRef.current.map((s) => (s.id === next.id ? next : s));
+      setSessions(nextList);
+      persistStore(nextList, next.id, deletedIdsRef.current, false);
       return next;
     },
-    []
+    [persistStore]
   );
 
   const computedItems = useMemo(() => {
-    if (!activeSession) return [];
-    return computeAllStocktakeItems(activeSession);
-  }, [activeSession]);
+    if (!displayedSession) return [];
+    return computeAllStocktakeItems(displayedSession);
+  }, [displayedSession]);
 
   const summary = useMemo(() => {
-    if (!activeSession) return null;
-    return computeStocktakeSummary(computedItems, activeSession.sections);
-  }, [computedItems, activeSession?.sections]);
+    if (!displayedSession) return null;
+    return computeStocktakeSummary(computedItems, displayedSession.sections);
+  }, [computedItems, displayedSession?.sections]);
 
   // Core scan handler shared by PC scanner and connected phones
   const processBarcodeScan = useCallback(
@@ -225,7 +345,7 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
       message: string;
     }> => {
       const cur = activeSessionRef.current;
-      if (!cur) {
+      if (!cur || isSessionReadOnly(cur)) {
         return {
           ok: false,
           productName: '',
@@ -512,7 +632,18 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
       diffQty: number;
       message: string;
     } => {
-      const cur = activeSessionRef.current!;
+      const cur = activeSessionRef.current;
+      if (!cur || isSessionReadOnly(cur)) {
+        return {
+          ok: false,
+          productName: params.parsedCode,
+          sectionQty: 0,
+          totalCountedQty: 0,
+          systemStock: 0,
+          diffQty: 0,
+          message: isAr ? 'الجرد منتهٍ أو مؤرشف (للقراءة فقط).' : 'Stocktake is ended/archived (read-only).',
+        };
+      }
       if (params.productKey) {
         const prod = cur.products.find((p) => p.key === params.productKey);
         if (prod) {
@@ -609,10 +740,16 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
     [isAr, updateActiveSession]
   );
 
-  // Start / Restart PeerJS Host
+  // Start / Restart PeerJS Host (only when an ACTIVE session exists)
   const startHost = useCallback(
     (codeOverride?: string) => {
       hostRef.current?.destroy();
+      const sCur = activeSessionRef.current;
+      if (!sCur || !isSessionActive(sCur)) {
+        hostRef.current = null;
+        setHostReady(false);
+        return;
+      }
       const targetCode = codeOverride || roomCode;
       setHostReady(false);
       setHostError(undefined);
@@ -765,18 +902,26 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
       hostRef.current = host;
       host.start();
     },
-    [roomCode, processBarcodeScan, isAr, updateActiveSession]
+    [roomCode, processBarcodeScan, isAr, updateActiveSession, buildLookupPayload, commitModalCount]
   );
 
-  // Initialize PeerJS Host once an active session is ready
+  // Initialize PeerJS Host ONLY when an active session is running; destroy immediately if ended/archived
   useEffect(() => {
-    if (!activeSession || hostRef.current) return;
-    startHost(roomCode);
+    if (!activeSession || !isSessionActive(activeSession)) {
+      hostRef.current?.destroy();
+      hostRef.current = null;
+      setHostReady(false);
+      setConnectedPhones([]);
+      return;
+    }
+    if (!hostRef.current) {
+      startHost(roomCode);
+    }
     return () => {
       hostRef.current?.destroy();
       hostRef.current = null;
     };
-  }, [Boolean(activeSession)]);
+  }, [activeSession?.id]);
 
   // Broadcast section/blindCount updates to phones
   useEffect(() => {
@@ -785,7 +930,7 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
 
   const syncSessionToLanHub = useCallback(async (forceCatalog = false) => {
     const s = activeSessionRef.current;
-    if (!s) return;
+    if (!s || !isSessionActive(s)) return;
     const sig = `${s.id}|${s.products.length}|${s.products[0]?.key || ''}|${s.products[s.products.length - 1]?.key || ''}`;
     const sendCatalog = forceCatalog || lastPushedCatalogSigRef.current !== sig;
 
@@ -851,9 +996,9 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
     }
   }, []);
 
-  // Push session updates to Local Server LAN Hub (debounced)
+  // Push session updates to Local Server LAN Hub (debounced, ONLY for active session)
   useEffect(() => {
-    if (!activeSession || joinRoomCode) return;
+    if (!activeSession || !isSessionActive(activeSession) || joinRoomCode) return;
     const t = setTimeout(() => {
       syncSessionToLanHub(false);
     }, 250);
@@ -869,14 +1014,20 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
     syncSessionToLanHub,
   ]);
 
-  // Poll Local Server LAN Hub for phone commits, sections, and Juleb lookup requests
+  // Poll Local Server LAN Hub for phone commits, sections, and Juleb lookup requests (ONLY when active)
   useEffect(() => {
-    if (!activeSession?.id || joinRoomCode) return;
+    if (!activeSession?.id || !isSessionActive(activeSession) || joinRoomCode) {
+      setLanPhones([]);
+      return;
+    }
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
     const tick = async () => {
       if (cancelled) return;
+      const curCheck = activeSessionRef.current;
+      if (!curCheck || !isSessionActive(curCheck)) return;
+
       const pollRes = await pollStocktakeLanEvents(lastLanSeqRef.current);
       if (cancelled) return;
 
@@ -919,7 +1070,7 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
           }
 
           const cur = activeSessionRef.current;
-          if (!cur) continue;
+          if (!cur || !isSessionActive(cur)) continue;
 
           if (ev.type === 'CREATE_SECTION' && ev.name) {
             const newId = ev.sectionId || `sec_${Date.now()}`;
@@ -1000,6 +1151,10 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
     };
   }, [activeSession?.id, joinRoomCode, commitModalCount, buildLookupPayload, syncSessionToLanHub, updateActiveSession]);
 
+  // ============================================================================
+  // EXPLICIT STOCKTAKE LIFECYCLE HANDLERS (START / END / ARCHIVE / DELETE)
+  // ============================================================================
+
   const handleStartNewSessionFromJuleb = () => {
     if (!liveSnapshot || !liveSnapshot.products?.length) {
       onTriggerSync();
@@ -1009,30 +1164,157 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
       activeSession &&
       !window.confirm(
         isAr
-          ? 'سيتم أرشفة الجرد الحالي والاحتفاظ به في الأرشيف ثم بدء جرد جديد ببيانات جوليب الحالية. متابعة؟'
-          : 'Archive the current stocktake and start a fresh one from Juleb?'
+          ? 'سيتم إنهاء وأرشفة الجرد الحالي نهائياً ثم بدء جرد جديد ببيانات جوليب الحالية. متابعة؟'
+          : 'End & archive the current stocktake and start a fresh one from Juleb?'
       )
     ) {
       return;
     }
 
     const now = Date.now();
-    const updatedPrev = sessions.map((s) =>
-      s.id === activeSession?.id ? { ...s, archivedAt: s.archivedAt || now } : s
+    const updatedPrev = sessionsRef.current.map((s) =>
+      s.id === activeSession?.id
+        ? {
+            ...s,
+            status: 'archived' as const,
+            endedAt: s.endedAt || now,
+            archivedAt: s.archivedAt || now,
+            updatedAt: now,
+          }
+        : s
     );
-    updatedPrev.forEach((s) => {
-      if (s.id === activeSession?.id) saveStocktakeSession(s);
-    });
 
     const fresh = createStocktakeSessionFromSnapshot(liveSnapshot, { isAr });
     const nextList = [fresh, ...updatedPrev];
+    lastPushedCatalogSigRef.current = '';
+    lastLanSeqRef.current = 0;
     setSessions(nextList);
     setActiveSessionIdState(fresh.id);
-    saveStocktakeSession(fresh);
-    setActiveStocktakeSessionId(fresh.id);
+    setViewingSessionId(null);
+    persistStore(nextList, fresh.id, deletedIdsRef.current, true);
+  };
+
+  const handleEndStocktake = () => {
+    const cur = activeSessionRef.current;
+    if (!cur) return;
+    if (
+      !window.confirm(
+        isAr
+          ? `إنهاء جرد «${cur.title}»؟ بعد الإنهاء يصبح الجرد للقراءة والتصدير فقط ولن يقبل أي تعديلات أو مسح باركود.`
+          : `End "${cur.title}"? Once ended, it becomes read-only and cannot accept new counts.`
+      )
+    ) {
+      return;
+    }
+    const now = Date.now();
+    const ended: StocktakeSession = {
+      ...cur,
+      status: 'ended',
+      endedAt: now,
+      updatedAt: now,
+    };
+    const nextList = sessionsRef.current.map((s) => (s.id === ended.id ? ended : s));
+    hostRef.current?.destroy();
+    hostRef.current = null;
+    setHostReady(false);
+    setConnectedPhones([]);
+    setLanPhones([]);
+    lastPushedCatalogSigRef.current = '';
+    clearStocktakeLanHub().catch(() => {});
+
+    setSessions(nextList);
+    setActiveSessionIdState(null);
+    setViewingSessionId(ended.id);
+    setActiveSubTab('stocktake_dashboard');
+    persistStore(nextList, null, deletedIdsRef.current, true);
+  };
+
+  const handleArchiveSession = (sessionId: string) => {
+    const target = sessionsRef.current.find((s) => s.id === sessionId);
+    if (!target) return;
+    const isAct = target.id === activeSessionIdRef.current;
+    if (
+      !window.confirm(
+        isAr
+          ? `أرشفة جرد «${target.title}»؟ لن يعمل هذا الجرد مرة أخرى وسيُحفظ في الأرشيف للقراءة والتصدير فقط.`
+          : `Archive "${target.title}"? It will remain read-only in the archive and will never reactivate.`
+      )
+    ) {
+      return;
+    }
+    const now = Date.now();
+    const nextList = sessionsRef.current.map((s) =>
+      s.id === sessionId
+        ? {
+            ...s,
+            status: 'archived' as const,
+            endedAt: s.endedAt || now,
+            archivedAt: s.archivedAt || now,
+            updatedAt: now,
+          }
+        : s
+    );
+
+    if (isAct) {
+      hostRef.current?.destroy();
+      hostRef.current = null;
+      setHostReady(false);
+      setConnectedPhones([]);
+      setLanPhones([]);
+      lastPushedCatalogSigRef.current = '';
+      clearStocktakeLanHub().catch(() => {});
+    }
+
+    const nextActiveId = isAct ? null : activeSessionIdRef.current;
+    setSessions(nextList);
+    if (isAct) {
+      setActiveSessionIdState(null);
+      setActiveSubTab('stocktake_dashboard');
+    }
+    setViewingSessionId((prev) => (prev === sessionId ? null : prev));
+    persistStore(nextList, nextActiveId, deletedIdsRef.current, true);
+  };
+
+  const handleDeleteSession = (sessionId: string) => {
+    const target = sessionsRef.current.find((s) => s.id === sessionId);
+    if (!target) return;
+    if (
+      !window.confirm(
+        isAr
+          ? `حذف جرد «${target.title}» نهائياً من هذا الجهاز والسيرفر؟ لا يمكن التراجع.`
+          : `Permanently delete "${target.title}" from this browser and the local server?`
+      )
+    ) {
+      return;
+    }
+
+    const now = Date.now();
+    const isAct = target.id === activeSessionIdRef.current;
+    const nextDeleted = { ...deletedIdsRef.current, [sessionId]: now };
+    const nextList = sessionsRef.current.filter((x) => x.id !== sessionId);
+
+    if (isAct) {
+      hostRef.current?.destroy();
+      hostRef.current = null;
+      setHostReady(false);
+      setConnectedPhones([]);
+      setLanPhones([]);
+      lastPushedCatalogSigRef.current = '';
+      clearStocktakeLanHub().catch(() => {});
+    }
+
+    const nextActiveId = isAct ? null : activeSessionIdRef.current;
+    setSessions(nextList);
+    if (isAct) {
+      setActiveSessionIdState(null);
+      setActiveSubTab('stocktake_dashboard');
+    }
+    setViewingSessionId((prev) => (prev === sessionId ? null : prev));
+    persistStore(nextList, nextActiveId, nextDeleted, true);
   };
 
   const handleRefreshCatalogOnly = () => {
+    if (!activeSessionRef.current || isSessionReadOnly(activeSessionRef.current)) return;
     if (!liveSnapshot || !liveSnapshot.products?.length) {
       onTriggerSync();
       return;
@@ -1051,14 +1333,23 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
       const now = Date.now();
       const nextList = [
         created,
-        ...sessions.map((s) =>
-          s.id === activeSession?.id ? { ...s, archivedAt: s.archivedAt || now } : s
+        ...sessionsRef.current.map((s) =>
+          s.id === activeSession?.id
+            ? {
+                ...s,
+                status: 'archived' as const,
+                endedAt: s.endedAt || now,
+                archivedAt: s.archivedAt || now,
+                updatedAt: now,
+              }
+            : s
         ),
       ];
+      lastPushedCatalogSigRef.current = '';
       setSessions(nextList);
       setActiveSessionIdState(created.id);
-      saveStocktakeSession(created);
-      setActiveStocktakeSessionId(created.id);
+      setViewingSessionId(null);
+      persistStore(nextList, created.id, deletedIdsRef.current, true);
     } catch {
       // ignore invalid file
     }
@@ -1072,15 +1363,26 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
       const text = await file.text();
       const parsed = JSON.parse(text) as StocktakeSession;
       if (!parsed || !parsed.id || !Array.isArray(parsed.products)) return;
-      const restored: StocktakeSession = {
+      const now = Date.now();
+      const isFinalized = Boolean(parsed.archivedAt || parsed.endedAt || parsed.status === 'archived' || parsed.status === 'ended');
+      const restored: StocktakeSession = normalizeSessionLifecycle({
         ...parsed,
-        archivedAt: null,
-        updatedAt: Date.now(),
-      };
-      setSessions((prev) => [restored, ...prev.filter((x) => x.id !== restored.id)]);
-      setActiveSessionIdState(restored.id);
-      saveStocktakeSession(restored);
-      setActiveStocktakeSessionId(restored.id);
+        status: isFinalized ? (parsed.status || (parsed.archivedAt ? 'archived' : 'ended')) : 'active',
+        updatedAt: now,
+      });
+      const nextDeleted = { ...deletedIdsRef.current };
+      delete nextDeleted[restored.id];
+
+      const nextList = [restored, ...sessionsRef.current.filter((x) => x.id !== restored.id)];
+      setSessions(nextList);
+      if (isSessionActive(restored)) {
+        setActiveSessionIdState(restored.id);
+        setViewingSessionId(null);
+        persistStore(nextList, restored.id, nextDeleted, true);
+      } else {
+        setViewingSessionId(restored.id);
+        persistStore(nextList, activeSessionIdRef.current, nextDeleted, true);
+      }
     } catch {
       // ignore invalid JSON
     }
@@ -1096,56 +1398,427 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
 
   const onlinePhonesCount = allConnectedPhones.filter((p) => p.online).length;
 
+  const fmtDateTime = (ts?: number | null) => {
+    if (!ts) return '';
+    return new Date(ts).toLocaleString(isAr ? 'ar-EG' : 'en-US', {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  };
+
   if (joinRoomCode) {
     return <MobileScannerView roomCode={joinRoomCode} isAr={isAr} />;
   }
 
-  // Empty state (no session & no snapshot yet)
-  if (!activeSession || !summary) {
+  // Archive / History list renderer used both in landing view and modal
+  const renderArchiveModal = () =>
+    showArchiveModal && (
+      <div
+        className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4"
+        onClick={() => setShowArchiveModal(false)}
+      >
+        <div
+          className="bg-white dark:bg-slate-800 rounded-2xl max-w-2xl w-full p-5 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-4 max-h-[85vh] flex flex-col"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-700 pb-3">
+            <div className="flex items-center gap-2">
+              <Archive className="w-5 h-5 text-brand-600" />
+              <h3 className="text-base font-black text-slate-900 dark:text-white">
+                {isAr ? 'أرشيف جلسات الجرد والنسخ الاحتياطي' : 'Stocktake Archive & Backups'}
+              </h3>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowArchiveModal(false)}
+              className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {displayedSession && (
+              <button
+                type="button"
+                onClick={() => exportStocktakeSessionJson(displayedSession)}
+                className="px-3 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white font-extrabold flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{isAr ? 'حفظ نسخة JSON للجلسة المعروضة' : 'Export Current JSON'}</span>
+              </button>
+            )}
+
+            <label className="cursor-pointer px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 font-extrabold flex items-center gap-1.5">
+              <Upload className="w-3.5 h-3.5 text-brand-500" />
+              <span>{isAr ? 'استيراد نسخة JSON' : 'Import JSON'}</span>
+              <input type="file" accept=".json" onChange={handleImportJsonBackup} className="hidden" />
+            </label>
+
+            <label className="cursor-pointer px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 font-extrabold flex items-center gap-1.5">
+              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-500" />
+              <span>{isAr ? 'جلسة جديدة من Excel' : 'New from Excel'}</span>
+              <input type="file" accept=".xlsx,.xls,.csv" onChange={handleExcelUpload} className="hidden" />
+            </label>
+          </div>
+
+          <div className="overflow-y-auto space-y-2.5 flex-1 pe-1">
+            {sessions.length === 0 ? (
+              <div className="py-10 text-center text-xs text-slate-400">
+                {isAr ? 'لا توجد جلسات جرد محفوظة.' : 'No saved stocktake sessions.'}
+              </div>
+            ) : (
+              sessions.map((s) => {
+                const st = getStocktakeSessionStatus(s);
+                const isCur = displayedSession?.id === s.id;
+                const sItems = computeAllStocktakeItems(s);
+                const sSum = computeStocktakeSummary(sItems, s.sections);
+                return (
+                  <div
+                    key={s.id}
+                    className={`p-3.5 rounded-xl border flex flex-wrap items-center justify-between gap-3 text-xs ${
+                      isCur
+                        ? 'bg-brand-50/70 dark:bg-brand-950/30 border-brand-400'
+                        : 'bg-slate-50 dark:bg-slate-900/60 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="font-black text-slate-900 dark:text-white flex flex-wrap items-center gap-2">
+                        <span>{s.title}</span>
+                        {st === 'active' && (
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px]">
+                            {isAr ? 'نشط الآن' : 'Active'}
+                          </span>
+                        )}
+                        {st === 'ended' && (
+                          <span className="px-2 py-0.5 rounded-full bg-sky-600 text-white text-[10px]">
+                            {isAr ? 'منتهي (للقراءة فقط)' : 'Ended (Read-Only)'}
+                          </span>
+                        )}
+                        {st === 'archived' && (
+                          <span className="px-2 py-0.5 rounded-full bg-amber-500 text-white text-[10px]">
+                            {isAr ? 'مؤرشف (للقراءة فقط)' : 'Archived (Read-Only)'}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-2">
+                        <span>
+                          {isAr ? 'البداية:' : 'Started:'} {fmtDateTime(s.startedAt || s.createdAt)}
+                        </span>
+                        {s.endedAt && (
+                          <span>
+                            • {isAr ? 'النهاية:' : 'Ended:'} {fmtDateTime(s.endedAt)}
+                          </span>
+                        )}
+                        <span>
+                          • {sSum.countedCount}/{sSum.totalRequiredCount} ({sSum.completionPercent}%)
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      {!isCur && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (st === 'active') {
+                              setActiveSessionIdState(s.id);
+                              setViewingSessionId(null);
+                              persistStore(sessionsRef.current, s.id, deletedIdsRef.current, true);
+                            } else {
+                              setViewingSessionId(s.id);
+                            }
+                            setShowArchiveModal(false);
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-brand-600 hover:bg-brand-700 text-white font-extrabold"
+                        >
+                          {st === 'active'
+                            ? isAr ? 'متابعة' : 'Resume'
+                            : isAr ? 'معاينة' : 'View'}
+                        </button>
+                      )}
+                      {st !== 'archived' && (
+                        <button
+                          type="button"
+                          onClick={() => handleArchiveSession(s.id)}
+                          className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-extrabold"
+                          title={isAr ? 'أرشفة الجرد' : 'Archive'}
+                        >
+                          <Archive className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => exportStocktakeToExcel(s, sItems, sSum, isAr)}
+                        className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold"
+                        title={isAr ? 'تصدير Excel' : 'Export Excel'}
+                      >
+                        <FileSpreadsheet className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteSession(s.id)}
+                        className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                        title={isAr ? 'حذف نهائي' : 'Delete Permanently'}
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      </div>
+    );
+
+  // Landing screen: no active session running and not previewing an archived/ended session
+  if (!displayedSession || !summary) {
     return (
-      <div className="rounded-3xl bg-white dark:bg-slate-800/95 border border-slate-200 dark:border-slate-700 p-8 text-center max-w-2xl mx-auto space-y-5 shadow-sm">
-        <div className="w-16 h-16 rounded-2xl bg-brand-600 text-white flex items-center justify-center mx-auto shadow-lg shadow-brand-600/25">
-          <ClipboardCheck className="w-8 h-8" />
-        </div>
-        <div className="space-y-1.5">
-          <h2 className="text-xl font-black text-slate-900 dark:text-white">
-            {isAr ? 'نظام جرد الصيدلية الذكي (PharPlus)' : 'PharPlus Smart Pharmacy Stocktake'}
-          </h2>
-          <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-            {isAr
-              ? 'اسحب أصناف وأرصدة الفرع مباشرة من جوليب عبر الإضافة، أو ارفع شيت إكسيل لبدء الجرد بالأرفف وقراءة GS1 وربط الهواتف.'
-              : 'Sync branch products from Juleb via extension, or upload an Excel catalog to start shelf stocktaking.'}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center justify-center gap-3">
-          <button
-            type="button"
-            disabled={syncingLive}
-            onClick={onTriggerSync}
-            className="px-5 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-extrabold flex items-center gap-2 shadow-sm"
-          >
-            <RefreshCw className={`w-4 h-4 ${syncingLive ? 'animate-spin' : ''}`} />
-            <span>{isAr ? 'سحب أصناف جوليب وبدء الجرد' : 'Sync Juleb & Start Stocktake'}</span>
-          </button>
+      <div className="space-y-6">
+        <div className="rounded-3xl bg-white dark:bg-slate-800/95 border border-slate-200 dark:border-slate-700 p-8 text-center max-w-2xl mx-auto space-y-5 shadow-sm">
+          <div className="w-16 h-16 rounded-2xl bg-brand-600 text-white flex items-center justify-center mx-auto shadow-lg shadow-brand-600/25">
+            <ClipboardCheck className="w-8 h-8" />
+          </div>
+          <div className="space-y-1.5">
+            <h2 className="text-xl font-black text-slate-900 dark:text-white">
+              {isAr ? 'نظام جرد الصيدلية الذكي (PharPlus)' : 'PharPlus Smart Pharmacy Stocktake'}
+            </h2>
+            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+              {isAr
+                ? 'ابدأ جرداً جديداً بسحب أصناف جوليب أو رفع ملف إكسيل، مع مزامنة تلقائية عبر السيرفر الداخلي بين كل المتصفحات.'
+                : 'Start a new stocktake from Juleb or Excel, automatically synced across browsers via the local server.'}
+            </p>
+            <div className="flex items-center justify-center gap-2 pt-1">
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold ${
+                  localServerOnline
+                    ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
+                    : 'bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <Server className="w-3 h-3" />
+                <span>
+                  {localServerOnline
+                    ? isAr ? 'السيرفر الداخلي متصل (مزامنة تلقائية)' : 'Local Server Connected'
+                    : isAr ? 'السيرفر الداخلي غير متصل (حفظ محلي)' : 'Local Server Offline (Browser Only)'}
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={handleManualServerSync}
+                disabled={manualSyncingServer}
+                className="px-2.5 py-1 rounded-full bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-[11px] font-extrabold flex items-center gap-1"
+              >
+                <RefreshCw className={`w-3 h-3 ${manualSyncingServer ? 'animate-spin' : ''}`} />
+                <span>{isAr ? 'تحديث من السيرفر' : 'Sync Server'}</span>
+              </button>
+            </div>
+          </div>
 
-          <label className="cursor-pointer px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 text-xs font-extrabold flex items-center gap-2">
-            <Upload className="w-4 h-4 text-brand-500" />
-            <span>{isAr ? 'بدء جرد من ملف Excel' : 'Start from Excel File'}</span>
-            <input type="file" accept=".xlsx,.xls,.csv" onChange={handleExcelUpload} className="hidden" />
-          </label>
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            {liveSnapshot && liveSnapshot.products?.length > 0 ? (
+              <button
+                type="button"
+                onClick={handleStartNewSessionFromJuleb}
+                className="px-5 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-extrabold flex items-center gap-2 shadow-sm"
+              >
+                <Play className="w-4 h-4" />
+                <span>
+                  {isAr
+                    ? `بدء جرد جديد الآن (${liveSnapshot.products.length.toLocaleString()} صنف)`
+                    : `Start New Stocktake (${liveSnapshot.products.length.toLocaleString()} SKUs)`}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={syncingLive}
+                onClick={onTriggerSync}
+                className="px-5 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-extrabold flex items-center gap-2 shadow-sm"
+              >
+                <RefreshCw className={`w-4 h-4 ${syncingLive ? 'animate-spin' : ''}`} />
+                <span>{isAr ? 'سحب أصناف جوليب لبدء الجرد' : 'Sync Juleb & Start Stocktake'}</span>
+              </button>
+            )}
 
-          <label className="cursor-pointer px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 text-xs font-extrabold flex items-center gap-2">
-            <FolderOpen className="w-4 h-4 text-emerald-500" />
-            <span>{isAr ? 'استعادة نسخة JSON' : 'Restore JSON Backup'}</span>
-            <input type="file" accept=".json" onChange={handleImportJsonBackup} className="hidden" />
-          </label>
+            <label className="cursor-pointer px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 text-xs font-extrabold flex items-center gap-2">
+              <Upload className="w-4 h-4 text-brand-500" />
+              <span>{isAr ? 'بدء جرد من ملف Excel' : 'Start from Excel File'}</span>
+              <input type="file" accept=".xlsx,.xls,.csv" onChange={handleExcelUpload} className="hidden" />
+            </label>
+
+            <label className="cursor-pointer px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 text-xs font-extrabold flex items-center gap-2">
+              <FolderOpen className="w-4 h-4 text-emerald-500" />
+              <span>{isAr ? 'استعادة نسخة JSON' : 'Restore JSON Backup'}</span>
+              <input type="file" accept=".json" onChange={handleImportJsonBackup} className="hidden" />
+            </label>
+          </div>
         </div>
+
+        {/* Previous Ended / Archived Stocktakes */}
+        {sessions.length > 0 && (
+          <div className="max-w-3xl mx-auto rounded-2xl bg-white dark:bg-slate-800/95 border border-slate-200 dark:border-slate-700 p-5 shadow-xs space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Archive className="w-4 h-4 text-brand-600" />
+                <h3 className="text-sm font-black text-slate-900 dark:text-white">
+                  {isAr ? `سجل الجرود السابقة والأرشيف (${sessions.length})` : `Previous & Archived Stocktakes (${sessions.length})`}
+                </h3>
+              </div>
+            </div>
+            <div className="space-y-2.5">
+              {sessions.map((s) => {
+                const st = getStocktakeSessionStatus(s);
+                const sItems = computeAllStocktakeItems(s);
+                const sSum = computeStocktakeSummary(sItems, s.sections);
+                return (
+                  <div
+                    key={s.id}
+                    className="p-3.5 rounded-xl border bg-slate-50 dark:bg-slate-900/60 border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-3 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-black text-slate-900 dark:text-white flex flex-wrap items-center gap-2">
+                        <span>{s.title}</span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] ${
+                            st === 'archived'
+                              ? 'bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300'
+                              : 'bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300'
+                          }`}
+                        >
+                          {st === 'archived'
+                            ? isAr ? 'مؤرشف (مغلق)' : 'Archived'
+                            : isAr ? 'منتهي (مغلق)' : 'Ended'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                        {isAr ? 'البداية:' : 'Start:'} {fmtDateTime(s.startedAt || s.createdAt)}
+                        {s.endedAt ? ` • ${isAr ? 'النهاية:' : 'End:'} ${fmtDateTime(s.endedAt)}` : ''} •{' '}
+                        {sSum.countedCount}/{sSum.totalRequiredCount} ({sSum.completionPercent}%)
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setViewingSessionId(s.id);
+                          setActiveSubTab('stocktake_dashboard');
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-brand-600 hover:bg-brand-700 text-white font-extrabold"
+                      >
+                        {isAr ? 'معاينة (قراءة فقط)' : 'View (Read-Only)'}
+                      </button>
+                      {st !== 'archived' && (
+                        <button
+                          type="button"
+                          onClick={() => handleArchiveSession(s.id)}
+                          className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-extrabold"
+                          title={isAr ? 'أرشفة' : 'Archive'}
+                        >
+                          <Archive className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => exportStocktakeToExcel(s, sItems, sSum, isAr)}
+                        className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold"
+                        title={isAr ? 'تصدير Excel' : 'Export Excel'}
+                      >
+                        <FileSpreadsheet className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => exportStocktakeSessionJson(s)}
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-200 hover:bg-slate-300 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 font-extrabold"
+                        title={isAr ? 'حفظ JSON' : 'Export JSON'}
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteSession(s.id)}
+                        className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                        title={isAr ? 'حذف نهائي' : 'Delete Permanently'}
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {renderArchiveModal()}
       </div>
     );
   }
 
+  const displayedStatus = getStocktakeSessionStatus(displayedSession);
+
   return (
     <div className="space-y-6">
+      {/* Read-Only Banner for Ended / Archived Sessions */}
+      {isReadOnly && (
+        <div className="rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="space-y-0.5">
+            <div className="font-black text-amber-900 dark:text-amber-200 flex items-center gap-2">
+              <Lock className="w-4 h-4" />
+              <span>
+                {displayedStatus === 'archived'
+                  ? isAr
+                    ? 'هذا الجرد مؤرشف (للقراءة والتصدير فقط — لا يمكن التعديل أو المسح عليه)'
+                    : 'This stocktake is archived (Read-Only — cannot be modified or reactivated)'
+                  : isAr
+                  ? 'تم إنهاء هذا الجرد (للقراءة والتصدير فقط — يمكنك أرشفته أو حذفه أو بدء جرد جديد)'
+                  : 'This stocktake has ended (Read-Only — you can archive, delete, or start a new one)'}
+              </span>
+            </div>
+            <div className="text-[11px] text-amber-800/80 dark:text-amber-300/80">
+              {isAr ? 'البداية:' : 'Started:'} {fmtDateTime(displayedSession.startedAt || displayedSession.createdAt)}
+              {displayedSession.endedAt
+                ? ` • ${isAr ? 'النهاية:' : 'Ended:'} ${fmtDateTime(displayedSession.endedAt)}`
+                : ''}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {displayedStatus !== 'archived' && (
+              <button
+                type="button"
+                onClick={() => handleArchiveSession(displayedSession.id)}
+                className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-extrabold flex items-center gap-1.5"
+              >
+                <Archive className="w-3.5 h-3.5" />
+                <span>{isAr ? 'أرشفة الجرد' : 'Archive'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => handleDeleteSession(displayedSession.id)}
+              className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-extrabold flex items-center gap-1.5"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>{isAr ? 'حذف الجرد نهائياً' : 'Delete Permanently'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewingSessionId(null)}
+              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 dark:hover:bg-slate-600 text-white font-extrabold flex items-center gap-1.5"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>{isAr ? 'العودة لبدء جرد جديد' : 'Back to Start'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Stocktake Control Header */}
       <div className="rounded-2xl bg-white dark:bg-slate-800/95 border border-slate-200 dark:border-slate-700 p-4 shadow-xs flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5">
@@ -1153,74 +1826,142 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
             <ClipboardCheck className="w-5 h-5" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-sm sm:text-base font-black text-slate-900 dark:text-white">
-                {activeSession.title}
+                {displayedSession.title}
               </h1>
-              {activeSession.archivedAt && (
+              {displayedStatus === 'active' ? (
+                <span className="px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 text-[10px] font-black">
+                  {isAr ? 'جرد نشط' : 'Active'}
+                </span>
+              ) : displayedStatus === 'ended' ? (
+                <span className="px-2 py-0.5 rounded-full bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300 text-[10px] font-black">
+                  {isAr ? 'منتهي' : 'Ended'}
+                </span>
+              ) : (
                 <span className="px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300 text-[10px] font-black">
                   {isAr ? 'مؤرشف' : 'Archived'}
                 </span>
               )}
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-bold flex items-center gap-1 ${
+                  localServerOnline
+                    ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-300'
+                }`}
+              >
+                <Server className="w-2.5 h-2.5" />
+                <span>{localServerOnline ? (isAr ? 'مزامن' : 'Synced') : isAr ? 'محلي' : 'Local'}</span>
+              </span>
             </div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400">
-              {activeSession.branchName} • {summary.countedCount}/{summary.totalRequiredCount}{' '}
-              {isAr ? 'صنف معدود' : 'counted'} ({summary.completionPercent}%) •{' '}
-              {isAr ? `مثبّت: ${summary.lockedCount}` : `Locked: ${summary.lockedCount}`}
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5">
+              <span>{displayedSession.branchName}</span>
+              <span>•</span>
+              <span className="inline-flex items-center gap-1">
+                <Clock className="w-3 h-3" />
+                {isAr ? 'البداية:' : 'Started:'} {fmtDateTime(displayedSession.startedAt || displayedSession.createdAt)}
+              </span>
+              {displayedSession.endedAt && (
+                <>
+                  <span>•</span>
+                  <span>
+                    {isAr ? 'النهاية:' : 'Ended:'} {fmtDateTime(displayedSession.endedAt)}
+                  </span>
+                </>
+              )}
+              <span>•</span>
+              <span>
+                {summary.countedCount}/{summary.totalRequiredCount}{' '}
+                {isAr ? 'صنف معدود' : 'counted'} ({summary.completionPercent}%) •{' '}
+                {isAr ? `مثبّت: ${summary.lockedCount}` : `Locked: ${summary.lockedCount}`}
+              </span>
             </div>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <button
-            type="button"
-            onClick={() => setActiveSubTab('stocktake_phones')}
-            className={`px-3 py-2 rounded-xl font-extrabold flex items-center gap-1.5 border transition-colors ${
-              onlinePhonesCount > 0
-                ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'
-                : 'bg-slate-100 dark:bg-slate-700 border-slate-200 dark:border-slate-600 text-slate-700 dark:text-slate-200'
-            }`}
-          >
-            <Smartphone className="w-3.5 h-3.5" />
-            <span>
-              {isAr
-                ? `ربط الهاتف (${onlinePhonesCount})`
-                : `Phones (${onlinePhonesCount})`}
-            </span>
-          </button>
+          {!isReadOnly && (
+            <>
+              <button
+                type="button"
+                onClick={() => setActiveSubTab('stocktake_phones')}
+                className={`px-3 py-2 rounded-xl font-extrabold flex items-center gap-1.5 border transition-colors ${
+                  onlinePhonesCount > 0
+                    ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-slate-100 dark:bg-slate-700 border-slate-200 dark:border-slate-600 text-slate-700 dark:text-slate-200'
+                }`}
+              >
+                <Smartphone className="w-3.5 h-3.5" />
+                <span>
+                  {isAr
+                    ? `ربط الهاتف (${onlinePhonesCount})`
+                    : `Phones (${onlinePhonesCount})`}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  updateActiveSession((s) => ({ ...s, blindCountForPhones: !s.blindCountForPhones }))
+                }
+                className={`px-3 py-2 rounded-xl font-extrabold flex items-center gap-1.5 border ${
+                  displayedSession.blindCountForPhones
+                    ? 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200'
+                    : 'bg-slate-100 dark:bg-slate-700 border-slate-200 dark:border-slate-600 text-slate-700 dark:text-slate-200'
+                }`}
+                title={isAr ? 'إخفاء رصيد جوليب عن الهواتف المربوطة' : 'Hide system stock on connected phones'}
+              >
+                {displayedSession.blindCountForPhones ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                <span className="hidden sm:inline">
+                  {displayedSession.blindCountForPhones
+                    ? isAr ? 'جرد أعمى' : 'Blind ON'
+                    : isAr ? 'إظهار الرصيد' : 'Blind OFF'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => updateActiveSession((s) => lockAllCountedInSession(s))}
+                className="px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-extrabold flex items-center gap-1.5 shadow-xs"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span>{isAr ? 'تثبيت المعدود' : 'Lock Counted'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleRefreshCatalogOnly}
+                disabled={syncingLive}
+                className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 font-extrabold flex items-center gap-1.5"
+                title={isAr ? 'تحديث أصناف وأرصدة جوليب دون مسح المعدود' : 'Refresh Juleb catalog without losing counts'}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingLive ? 'animate-spin' : ''}`} />
+                <span className="hidden xl:inline">{isAr ? 'تحديث جوليب' : 'Refresh Juleb'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleEndStocktake}
+                className="px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-extrabold flex items-center gap-1.5 shadow-xs"
+              >
+                <StopCircle className="w-3.5 h-3.5" />
+                <span>{isAr ? 'إنهاء الجرد' : 'End Stocktake'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleArchiveSession(displayedSession.id)}
+                className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 dark:hover:bg-slate-600 text-white font-extrabold flex items-center gap-1.5 shadow-xs"
+              >
+                <Archive className="w-3.5 h-3.5" />
+                <span>{isAr ? 'أرشفة' : 'Archive'}</span>
+              </button>
+            </>
+          )}
 
           <button
             type="button"
-            onClick={() =>
-              updateActiveSession((s) => ({ ...s, blindCountForPhones: !s.blindCountForPhones }))
-            }
-            className={`px-3 py-2 rounded-xl font-extrabold flex items-center gap-1.5 border ${
-              activeSession.blindCountForPhones
-                ? 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200'
-                : 'bg-slate-100 dark:bg-slate-700 border-slate-200 dark:border-slate-600 text-slate-700 dark:text-slate-200'
-            }`}
-            title={isAr ? 'إخفاء رصيد جوليب عن الهواتف المربوطة' : 'Hide system stock on connected phones'}
-          >
-            {activeSession.blindCountForPhones ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-            <span className="hidden sm:inline">
-              {activeSession.blindCountForPhones
-                ? isAr ? 'جرد أعمى' : 'Blind ON'
-                : isAr ? 'إظهار الرصيد' : 'Blind OFF'}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => updateActiveSession((s) => lockAllCountedInSession(s))}
-            className="px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-extrabold flex items-center gap-1.5 shadow-xs"
-          >
-            <Lock className="w-3.5 h-3.5" />
-            <span>{isAr ? 'تثبيت المعدود' : 'Lock Counted'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => exportStocktakeToExcel(activeSession, computedItems, summary, isAr)}
+            onClick={() => exportStocktakeToExcel(displayedSession, computedItems, summary, isAr)}
             className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold flex items-center gap-1.5 shadow-xs"
           >
             <FileSpreadsheet className="w-3.5 h-3.5" />
@@ -1229,13 +1970,12 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
 
           <button
             type="button"
-            onClick={handleRefreshCatalogOnly}
-            disabled={syncingLive}
-            className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 font-extrabold flex items-center gap-1.5"
-            title={isAr ? 'تحديث أصناف وأرصدة جوليب دون مسح المعدود' : 'Refresh Juleb catalog without losing counts'}
+            onClick={handleManualServerSync}
+            disabled={manualSyncingServer}
+            className="px-2.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 font-extrabold flex items-center gap-1.5"
+            title={isAr ? 'مزامنة الجرد عبر السيرفر الداخلي' : 'Sync stocktake with local server'}
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${syncingLive ? 'animate-spin' : ''}`} />
-            <span className="hidden xl:inline">{isAr ? 'تحديث جوليب' : 'Refresh Juleb'}</span>
+            <Server className={`w-3.5 h-3.5 ${manualSyncingServer ? 'animate-pulse text-brand-500' : ''}`} />
           </button>
 
           <button
@@ -1263,24 +2003,31 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
       {/* Sub-views */}
       {(activeSubTab === 'stocktake_dashboard' || !activeSubTab) && (
         <StocktakeDashboard
-          session={activeSession}
+          session={displayedSession}
           summary={summary}
           isAr={isAr}
           onGoToTab={setActiveSubTab}
           onSelectSection={(secId) =>
-            updateActiveSession((s) => ({ ...s, activeSectionId: secId }))
+            !isReadOnly && updateActiveSession((s) => ({ ...s, activeSectionId: secId }))
           }
         />
       )}
 
       {activeSubTab === 'stocktake_count' && (
         <StocktakeSectionsAndScan
-          session={activeSession}
+          session={displayedSession}
           computedItems={computedItems}
           isAr={isAr}
-          onSelectSection={(secId) =>
-            updateActiveSession((s) => ({ ...s, activeSectionId: secId }))
-          }
+          readOnly={isReadOnly}
+          onSelectSection={(secId) => {
+            if (isReadOnly) {
+              setSessions((prev) =>
+                prev.map((s) => (s.id === displayedSession.id ? { ...s, activeSectionId: secId } : s))
+              );
+            } else {
+              updateActiveSession((s) => ({ ...s, activeSectionId: secId }));
+            }
+          }}
           onAddSection={(name) =>
             updateActiveSession((s) => addSectionToSession(s, name).session)
           }
@@ -1372,9 +2119,10 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
 
       {activeSubTab === 'stocktake_items' && (
         <StocktakeItemsTable
-          session={activeSession}
+          session={displayedSession}
           computedItems={computedItems}
           isAr={isAr}
+          readOnly={isReadOnly}
           onToggleLock={(productKey) =>
             updateActiveSession((s) => toggleItemLockInSession(s, productKey))
           }
@@ -1394,7 +2142,7 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
         />
       )}
 
-      {activeSubTab === 'stocktake_phones' && (
+      {activeSubTab === 'stocktake_phones' && !isReadOnly && (
         <StocktakePhoneConnectModal
           roomCode={roomCode}
           hostReady={hostReady}
@@ -1402,9 +2150,9 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
           lanHubReady={lanHubReady}
           lanIps={lanIps}
           lanPort={lanPort}
-          blindCount={activeSession.blindCountForPhones}
+          blindCount={displayedSession.blindCountForPhones}
           connectedPhones={allConnectedPhones}
-          scanLogs={activeSession.scanLogs}
+          scanLogs={displayedSession.scanLogs}
           isAr={isAr}
           onToggleBlindCount={() =>
             updateActiveSession((s) => ({ ...s, blindCountForPhones: !s.blindCountForPhones }))
@@ -1423,140 +2171,7 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
         />
       )}
 
-      {/* Sessions Archive & Backup Modal */}
-      {showArchiveModal && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => setShowArchiveModal(false)}
-        >
-          <div
-            className="bg-white dark:bg-slate-800 rounded-2xl max-w-2xl w-full p-5 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-4 max-h-[85vh] flex flex-col"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-700 pb-3">
-              <div className="flex items-center gap-2">
-                <Archive className="w-5 h-5 text-brand-600" />
-                <h3 className="text-base font-black text-slate-900 dark:text-white">
-                  {isAr ? 'أرشيف جلسات الجرد والنسخ الاحتياطي' : 'Stocktake Archive & Backups'}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowArchiveModal(false)}
-                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <button
-                type="button"
-                onClick={() => exportStocktakeSessionJson(activeSession)}
-                className="px-3 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white font-extrabold flex items-center gap-1.5"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>{isAr ? 'حفظ نسخة JSON للجلسة الحالية' : 'Export Active JSON'}</span>
-              </button>
-
-              <label className="cursor-pointer px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 font-extrabold flex items-center gap-1.5">
-                <Upload className="w-3.5 h-3.5 text-brand-500" />
-                <span>{isAr ? 'استيراد نسخة JSON' : 'Import JSON'}</span>
-                <input type="file" accept=".json" onChange={handleImportJsonBackup} className="hidden" />
-              </label>
-
-              <label className="cursor-pointer px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 font-extrabold flex items-center gap-1.5">
-                <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-500" />
-                <span>{isAr ? 'جلسة جديدة من Excel' : 'New from Excel'}</span>
-                <input type="file" accept=".xlsx,.xls,.csv" onChange={handleExcelUpload} className="hidden" />
-              </label>
-            </div>
-
-            <div className="overflow-y-auto space-y-2.5 flex-1 pe-1">
-              {sessions.map((s) => {
-                const isCur = s.id === activeSession.id;
-                const sItems = computeAllStocktakeItems(s);
-                const sSum = computeStocktakeSummary(sItems, s.sections);
-                return (
-                  <div
-                    key={s.id}
-                    className={`p-3.5 rounded-xl border flex flex-wrap items-center justify-between gap-3 text-xs ${
-                      isCur
-                        ? 'bg-brand-50/70 dark:bg-brand-950/30 border-brand-400'
-                        : 'bg-slate-50 dark:bg-slate-900/60 border-slate-200 dark:border-slate-700'
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="font-black text-slate-900 dark:text-white flex items-center gap-2">
-                        <span>{s.title}</span>
-                        {isCur && (
-                          <span className="px-2 py-0.5 rounded-full bg-brand-600 text-white text-[10px]">
-                            {isAr ? 'مفتوحة الآن' : 'Active'}
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                        {new Date(s.createdAt).toLocaleString(isAr ? 'ar-EG' : 'en-US')} •{' '}
-                        {sSum.countedCount}/{sSum.totalRequiredCount} ({sSum.completionPercent}%)
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1.5">
-                      {!isCur && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setActiveSessionIdState(s.id);
-                            setActiveStocktakeSessionId(s.id);
-                            setShowArchiveModal(false);
-                          }}
-                          className="px-3 py-1.5 rounded-lg bg-brand-600 hover:bg-brand-700 text-white font-extrabold"
-                        >
-                          {isAr ? 'فتح' : 'Open'}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => exportStocktakeToExcel(s, sItems, sSum, isAr)}
-                        className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold"
-                        title={isAr ? 'تصدير Excel' : 'Export Excel'}
-                      >
-                        <FileSpreadsheet className="w-3.5 h-3.5" />
-                      </button>
-                      {sessions.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (
-                              window.confirm(
-                                isAr ? `حذف جلسة «${s.title}» نهائياً؟` : `Delete "${s.title}"?`
-                              )
-                            ) {
-                              deleteStocktakeSession(s.id);
-                              setSessions((prev) => {
-                                const rem = prev.filter((x) => x.id !== s.id);
-                                if (isCur && rem[0]) {
-                                  setActiveSessionIdState(rem[0].id);
-                                  setActiveStocktakeSessionId(rem[0].id);
-                                }
-                                return rem;
-                              });
-                            }
-                          }}
-                          className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40"
-                          title={isAr ? 'حذف' : 'Delete'}
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      )}
+      {renderArchiveModal()}
     </div>
   );
 };
