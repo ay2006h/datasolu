@@ -984,7 +984,10 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
               cat: p.category,
               sp: p.salePrice,
               cp: p.costPrice,
-              st: p.systemStock,
+              st:
+                s.records[p.key]?.locked && s.records[p.key]?.frozenSystemStock !== undefined
+                  ? s.records[p.key].frozenSystemStock!
+                  : p.systemStock,
               ...(p.isUnknown ? { u: true } : {}),
             })),
           }
@@ -2391,7 +2394,11 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
                 onClick={handleRefreshCatalogOnly}
                 disabled={syncingLive}
                 className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 font-extrabold flex items-center gap-1.5"
-                title={isAr ? 'تحديث أصناف وأرصدة جوليب دون مسح المعدود' : 'Refresh Juleb catalog without losing counts'}
+                title={
+                  isAr
+                    ? 'تحديث أصناف وأرصدة جوليب للأصناف غير المثبّتة فقط (الأصناف المثبّتة تحتفظ برصيدها وقت التثبيت)'
+                    : 'Refresh Juleb stock for unlocked items only (locked items keep their frozen stock)'
+                }
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${syncingLive ? 'animate-spin' : ''}`} />
                 <span className="hidden xl:inline">{isAr ? 'تحديث جوليب' : 'Refresh Juleb'}</span>

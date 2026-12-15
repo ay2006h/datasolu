@@ -129,6 +129,34 @@ export function refreshSessionCatalogFromSnapshot(
 ): StocktakeSession {
   const incoming = buildCatalogFromSnapshot(snapshot);
   const incomingByKey = new Map(incoming.map((p) => [p.key, p]));
+  const existingByKey = new Map(session.products.map((p) => [p.key, p]));
+  const nextRecords: Record<string, StocktakeItemRecord> = { ...session.records };
+
+  const updatedIncoming = incoming.map((p) => {
+    const rec = session.records[p.key];
+    const isLocked = Boolean(
+      rec && (rec.locked || Object.values(rec.lockedSections || {}).some(Boolean))
+    );
+    if (isLocked && existingByKey.has(p.key)) {
+      const existing = existingByKey.get(p.key)!;
+      const frozenStock =
+        rec!.frozenSystemStock !== undefined
+          ? roundQty(rec!.frozenSystemStock)
+          : existing.systemStock;
+      nextRecords[p.key] = {
+        ...rec!,
+        frozenSystemStock: frozenStock,
+      };
+      return {
+        ...p,
+        systemStock: frozenStock,
+        costPrice: existing.costPrice > 0 ? existing.costPrice : p.costPrice,
+        salePrice: existing.salePrice > 0 ? existing.salePrice : p.salePrice,
+      };
+    }
+    return p;
+  });
+
   const unknownItems = session.products.filter((p) => p.isUnknown);
   // Keep previously existing catalog products that have user records even if dropped from snapshot
   const preservedMissing = session.products.filter(
@@ -139,7 +167,8 @@ export function refreshSessionCatalogFromSnapshot(
     ...session,
     branchName: snapshot.branchName || snapshot.branch?.name || session.branchName,
     updatedAt: Date.now(),
-    products: [...incoming, ...preservedMissing, ...unknownItems],
+    products: [...updatedIncoming, ...preservedMissing, ...unknownItems],
+    records: nextRecords,
   };
 }
 
@@ -235,7 +264,13 @@ export function computeStocktakeItem(
   }
 
   const hasBeenCounted = Boolean(record && (record.explicitlyCounted || countedQty > 0));
-  const systemStock = roundQty(product.systemStock);
+  const isItemLocked = Boolean(
+    record && (record.locked || Object.values(record.lockedSections || {}).some(Boolean))
+  );
+  const systemStock =
+    isItemLocked && record?.frozenSystemStock !== undefined
+      ? roundQty(record.frozenSystemStock)
+      : roundQty(product.systemStock);
 
   let status: StocktakeStatus;
   let diffQty = 0;
@@ -580,6 +615,9 @@ export function commitProductSectionCount(
     explicitlyCounted: true,
     locked: anyLocked,
     lockedAt: anyLocked ? now : undefined,
+    frozenSystemStock: anyLocked
+      ? prevRec.frozenSystemStock ?? product.systemStock
+      : undefined,
     lastCountedAt: now,
     lastDevice: params.deviceName,
   };
@@ -833,6 +871,7 @@ export function setItemTotalQtyInSession(
           lockedSections: {},
           locked: false,
           lockedAt: undefined,
+          frozenSystemStock: undefined,
           explicitlyCounted: true,
           lastCountedAt: now,
           lastDevice: params.deviceName,
@@ -960,6 +999,7 @@ export function toggleItemLockInSession(
   forceState?: boolean,
   sectionId?: string
 ): StocktakeSession {
+  const prod = session.products.find((p) => p.key === productKey);
   const prevRec: StocktakeItemRecord = session.records[productKey] || {
     sectionCounts: {},
     lockedSections: {},
@@ -991,6 +1031,9 @@ export function toggleItemLockInSession(
           explicitlyCounted: nextSecLocked ? true : prevRec.explicitlyCounted,
           locked: anyLocked,
           lockedAt: anyLocked ? now : undefined,
+          frozenSystemStock: anyLocked
+            ? prevRec.frozenSystemStock ?? prod?.systemStock
+            : undefined,
         },
       },
     };
@@ -1014,6 +1057,9 @@ export function toggleItemLockInSession(
         explicitlyCounted: nextLocked ? true : prevRec.explicitlyCounted,
         locked: nextLocked,
         lockedAt: nextLocked ? now : undefined,
+        frozenSystemStock: nextLocked
+          ? prevRec.frozenSystemStock ?? prod?.systemStock
+          : undefined,
       },
     },
   };
@@ -1024,6 +1070,7 @@ export function lockAllCountedInSession(
   sectionId?: string
 ): StocktakeSession {
   const now = Date.now();
+  const prodStockByKey = new Map(session.products.map((p) => [p.key, p.systemStock]));
   const nextRecords: Record<string, StocktakeItemRecord> = { ...session.records };
   for (const [key, rec] of Object.entries(nextRecords)) {
     const total = Object.values(rec.sectionCounts).reduce((a, b) => a + (Number(b) || 0), 0);
@@ -1035,6 +1082,7 @@ export function lockAllCountedInSession(
           lockedSections: nextLs,
           locked: true,
           lockedAt: now,
+          frozenSystemStock: rec.frozenSystemStock ?? prodStockByKey.get(key),
         };
       }
     } else if (rec.explicitlyCounted || total > 0) {
@@ -1047,6 +1095,7 @@ export function lockAllCountedInSession(
         lockedSections: nextLs,
         locked: true,
         lockedAt: now,
+        frozenSystemStock: rec.frozenSystemStock ?? prodStockByKey.get(key),
       };
     }
   }
@@ -1316,12 +1365,22 @@ export function mergeStocktakeSessions(
       (n, i, arr): n is string => Boolean(n) && arr.indexOf(n) === i
     );
 
+    const frozenFromSide =
+      locked && newerRec?.locked && newerRec.frozenSystemStock !== undefined
+        ? newerRec.frozenSystemStock
+        : locked && recA?.locked && recA.frozenSystemStock !== undefined
+        ? recA.frozenSystemStock
+        : locked && recB?.locked && recB.frozenSystemStock !== undefined
+        ? recB.frozenSystemStock
+        : undefined;
+
     mergedRecords[key] = {
       sectionCounts: mergedSectionCounts,
       lockedSections: mergedLockedSections,
       explicitlyCounted,
       locked,
       ...(locked ? { lockedAt: Math.max(recA?.lockedAt || 0, recB?.lockedAt || 0) || now } : {}),
+      ...(frozenFromSide !== undefined ? { frozenSystemStock: frozenFromSide } : {}),
       ...(lastCountedAt ? { lastCountedAt } : {}),
       ...(newerRec?.lastDevice ? { lastDevice: newerRec.lastDevice } : {}),
       ...(notes.length ? { note: notes.join(' | ') } : {}),

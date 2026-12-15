@@ -575,6 +575,8 @@ export interface StocktakeItemRecord {
   /** True when locked/confirmed (any locked shelf or full item lock) */
   locked: boolean;
   lockedAt?: number;
+  /** System stock frozen at lock time so post-lock sales in Juleb don't create false variances */
+  frozenSystemStock?: number;
   lastCountedAt?: number;
   lastDevice?: string;
   note?: string;
