@@ -16,7 +16,7 @@ import {
 import { analyzeColumns } from './excelParser';
 
 export const EXPECTED_SERVER_VERSION = '3.7.0';
-export const EXPECTED_EXTENSION_VERSION = '2.7.0';
+export const EXPECTED_EXTENSION_VERSION = '2.8.0';
 
 const LOCAL_SYNC_ENDPOINTS = ['http://127.0.0.1:8080', 'http://localhost:8080'];
 const LOCAL_PRINT_ENDPOINTS = ['http://127.0.0.1:9123', 'http://localhost:9123'];
@@ -624,6 +624,43 @@ export async function lookupBarcodeInJuleb(code: string): Promise<{
   return res;
 }
 
+export async function fetchFullStocktakeCatalogFromJuleb(): Promise<{
+  ok: boolean;
+  fullCatalog?: boolean;
+  totalProducts?: number;
+  zeroStockCount?: number;
+  inStockCount?: number;
+  julebTabOpen?: boolean;
+  unsupportedExtension?: boolean;
+  snapshot?: BranchAnalyticsSnapshot | null;
+  error?: string;
+}> {
+  const res = await sendExtensionMessage<any>('DATASOLU_FETCH_STOCKTAKE_CATALOG', {}, 240000);
+  if (!res) {
+    return {
+      ok: false,
+      error: 'تعذّر التواصل مع إضافة جوليب — تأكد من تثبيت الإضافة وفتح تبويب جوليب.',
+    };
+  }
+  if (res.ok === false && /Unknown request/i.test(String(res.error || ''))) {
+    return {
+      ok: false,
+      unsupportedExtension: true,
+      error: 'إضافة جوليب المثبتة قديمة ولا تدعم سحب أصناف الرصيد الصفر — حدّث الإضافة إلى v2.8.0 من دليل التشغيل.',
+    };
+  }
+  return {
+    ok: Boolean(res.ok),
+    fullCatalog: Boolean(res.fullCatalog),
+    totalProducts: Number(res.totalProducts || res.snapshot?.products?.length) || 0,
+    zeroStockCount: Number(res.zeroStockCount) || 0,
+    inStockCount: Number(res.inStockCount) || 0,
+    julebTabOpen: res.julebTabOpen,
+    snapshot: (res.snapshot as BranchAnalyticsSnapshot) || null,
+    error: res.error,
+  };
+}
+
 async function callLocalSyncEndpoint<T = any>(
   pathWithQuery: string,
   options: RequestInit = {},
@@ -708,7 +745,7 @@ export async function pushStocktakeHostSync(payload: {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     },
-    10000
+    25000
   );
 }
 
@@ -1220,6 +1257,8 @@ export function isRealSnapshotProduct(p: {
   name?: string;
   code?: string;
   barcode?: string;
+  gtin?: string;
+  extraBarcodes?: string[];
   onHand?: number;
 }): boolean {
   if (!p) return false;
@@ -1229,7 +1268,11 @@ export function isRealSnapshotProduct(p: {
   const name = String(p.name || '').trim();
   if (name && SNAPSHOT_NON_REAL_NAMES_RE.test(name)) return false;
   const barcode = String(p.barcode || '').trim();
-  if (!code && !barcode) return false;
+  const gtin = String(p.gtin || '').trim();
+  const hasExtra =
+    Array.isArray(p.extraBarcodes) &&
+    p.extraBarcodes.some((b) => String(b || '').trim().length > 0);
+  if (!code && !barcode && !gtin && !hasExtra) return false;
   return true;
 }
 

@@ -69,6 +69,7 @@ import { generateRoomCode, StocktakePeerHost } from '../../utils/stocktakePeerSy
 import {
   clearStocktakeLanHub,
   disconnectStocktakeLanPhone,
+  fetchFullStocktakeCatalogFromJuleb,
   lookupBarcodeInJuleb,
   pollStocktakeLanEvents,
   pushStocktakeHostSync,
@@ -121,6 +122,11 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
   const [mergeTitle, setMergeTitle] = useState<string>('');
   const [localServerOnline, setLocalServerOnline] = useState(false);
   const [manualSyncingServer, setManualSyncingServer] = useState(false);
+  const [fetchingFullCatalog, setFetchingFullCatalog] = useState(false);
+  const [catalogNotice, setCatalogNotice] = useState<{
+    type: 'ok' | 'warn';
+    text: string;
+  } | null>(null);
 
   // PeerJS Host State
   const [roomCode, setRoomCode] = useState<string>(() => generateRoomCode());
@@ -663,6 +669,7 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
             blockedByLock: false,
             newSectionQty: 0,
             newTotalQty: 0,
+            productName: prod.name,
           };
           updateActiveSession((latest) => {
             res = commitProductSectionCount(latest, {
@@ -676,23 +683,26 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
               parsedCode: params.parsedCode,
               deviceName: params.deviceName,
               source: params.source,
+              customName: params.customName,
             });
             return res.session;
           });
+
+          const effectiveName = res.productName || prod.name;
 
           if (res.blockedByLock) {
             return {
               ok: false,
               blockedByLock: true,
               isUnknown: Boolean(prod.isUnknown),
-              productName: prod.name,
+              productName: effectiveName,
               sectionQty: res.newSectionQty,
               totalCountedQty: res.newTotalQty,
               systemStock: prod.systemStock,
               diffQty: roundQty(res.newTotalQty - prod.systemStock),
               message: isAr
-                ? `الصنف «${prod.name}» مثبّت في هذا الرف.`
-                : `"${prod.name}" is locked in this shelf.`,
+                ? `الصنف «${effectiveName}» مثبّت في هذا الرف.`
+                : `"${effectiveName}" is locked in this shelf.`,
             };
           }
 
@@ -700,14 +710,14 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
           return {
             ok: true,
             isUnknown: Boolean(prod.isUnknown),
-            productName: prod.name,
+            productName: effectiveName,
             sectionQty: res.newSectionQty,
             totalCountedQty: res.newTotalQty,
             systemStock: prod.systemStock,
             diffQty,
             message: isAr
-              ? `تم حفظ${params.lock ? ' وتثبيت' : ''} «${prod.name}» (الرف: ${res.newSectionQty} • الإجمالي: ${res.newTotalQty})`
-              : `Saved${params.lock ? ' & locked' : ''} "${prod.name}" (Shelf: ${res.newSectionQty}, Total: ${res.newTotalQty})`,
+              ? `تم حفظ${params.lock ? ' وتثبيت' : ''} «${effectiveName}» (الرف: ${res.newSectionQty} • الإجمالي: ${res.newTotalQty})`
+              : `Saved${params.lock ? ' & locked' : ''} "${effectiveName}" (Shelf: ${res.newSectionQty}, Total: ${res.newTotalQty})`,
           };
         }
       }
@@ -942,7 +952,11 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
   const syncSessionToLanHub = useCallback(async (forceCatalog = false) => {
     const s = activeSessionRef.current;
     if (!s || !isSessionActive(s)) return;
-    const sig = `${s.id}|${s.products.length}|${s.products[0]?.key || ''}|${s.products[s.products.length - 1]?.key || ''}`;
+    const unknownSig = s.products
+      .filter((p) => p.isUnknown)
+      .map((p) => `${p.key}:${p.name}`)
+      .join(',');
+    const sig = `${s.id}|${s.products.length}|${s.products[0]?.key || ''}|${s.products[s.products.length - 1]?.key || ''}|${unknownSig}`;
     const sendCatalog = forceCatalog || lastPushedCatalogSigRef.current !== sig;
 
     const compactRecords: Record<
@@ -1169,20 +1183,69 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
   // EXPLICIT STOCKTAKE LIFECYCLE HANDLERS (START / END / ARCHIVE / DELETE)
   // ============================================================================
 
-  const handleStartNewSessionFromJuleb = () => {
-    if (!liveSnapshot || !liveSnapshot.products?.length) {
-      onTriggerSync();
-      return;
-    }
+  const handleStartNewSessionFromJuleb = async () => {
+    if (fetchingFullCatalog) return;
     if (
       activeSession &&
       !window.confirm(
         isAr
-          ? 'سيتم إنهاء وأرشفة الجرد الحالي نهائياً ثم بدء جرد جديد ببيانات جوليب الحالية. متابعة؟'
-          : 'End & archive the current stocktake and start a fresh one from Juleb?'
+          ? 'سيتم إنهاء وأرشفة الجرد الحالي نهائياً ثم بدء جرد جديد ببيانات جوليب الكاملة (شاملة الأصناف ذات الرصيد 0). متابعة؟'
+          : 'End & archive the current stocktake and start a fresh one with all Juleb items (including 0-stock)?'
       )
     ) {
       return;
+    }
+
+    let snapshotToUse: BranchAnalyticsSnapshot | null = null;
+
+    if (extensionReadyRef.current) {
+      setFetchingFullCatalog(true);
+      setCatalogNotice(null);
+      try {
+        const fullRes = await fetchFullStocktakeCatalogFromJuleb();
+        if (fullRes.ok && fullRes.snapshot?.products?.length) {
+          snapshotToUse = fullRes.snapshot;
+          const total = fullRes.totalProducts ?? fullRes.snapshot.products.length;
+          const zeroCnt = fullRes.zeroStockCount ?? 0;
+          setCatalogNotice({
+            type: 'ok',
+            text: isAr
+              ? `تم سحب ${total.toLocaleString()} صنف من جوليب لبدء الجرد (شاملة ${zeroCnt.toLocaleString()} صنف رصيد 0).`
+              : `Pulled ${total.toLocaleString()} Juleb items for stocktake (including ${zeroCnt.toLocaleString()} zero-stock items).`,
+          });
+        } else if (liveSnapshot && liveSnapshot.products?.length) {
+          snapshotToUse = liveSnapshot;
+          setCatalogNotice({
+            type: 'warn',
+            text: fullRes.unsupportedExtension
+              ? isAr
+                ? 'تم البدء بآخر لقطة متاحة — حدّث إضافة جوليب إلى v2.8.0 لسحب أصناف الرصيد الصفر أيضاً.'
+                : 'Started from cached snapshot — update Juleb extension to v2.8.0 to include 0-stock items.'
+              : fullRes.error ||
+                (isAr
+                  ? 'تعذّر سحب الكتالوج الكامل من الإضافة، تم البدء بآخر لقطة متاحة.'
+                  : 'Full catalog pull failed; started from cached snapshot.'),
+          });
+        } else {
+          setCatalogNotice({
+            type: 'warn',
+            text:
+              fullRes.error ||
+              (isAr
+                ? 'افتح تبويب جوليب (juleb.com) وسجّل الدخول أولاً ثم أعد المحاولة.'
+                : 'Open a Juleb tab (juleb.com) and sign in first, then try again.'),
+          });
+          return;
+        }
+      } finally {
+        setFetchingFullCatalog(false);
+      }
+    } else {
+      if (!liveSnapshot || !liveSnapshot.products?.length) {
+        onTriggerSync();
+        return;
+      }
+      snapshotToUse = liveSnapshot;
     }
 
     const now = Date.now();
@@ -1200,7 +1263,7 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
         : s
     );
 
-    const fresh = createStocktakeSessionFromSnapshot(liveSnapshot, { isAr });
+    const fresh = createStocktakeSessionFromSnapshot(snapshotToUse, { isAr });
     const nextList = [fresh, ...updatedPrev];
     lastPushedCatalogSigRef.current = '';
     lastLanSeqRef.current = 0;
@@ -1516,8 +1579,64 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
     persistStore(nextList, merged.id, deletedIdsRef.current, true);
   };
 
-  const handleRefreshCatalogOnly = () => {
-    if (!activeSessionRef.current || isSessionReadOnly(activeSessionRef.current)) return;
+  const handleRefreshCatalogOnly = async () => {
+    if (
+      !activeSessionRef.current ||
+      isSessionReadOnly(activeSessionRef.current) ||
+      fetchingFullCatalog
+    ) {
+      return;
+    }
+
+    if (extensionReadyRef.current) {
+      setFetchingFullCatalog(true);
+      setCatalogNotice(null);
+      try {
+        const fullRes = await fetchFullStocktakeCatalogFromJuleb();
+        if (fullRes.ok && fullRes.snapshot?.products?.length) {
+          updateActiveSession((prev) => refreshSessionCatalogFromSnapshot(prev, fullRes.snapshot!));
+          lastPushedCatalogSigRef.current = '';
+          const total = fullRes.totalProducts ?? fullRes.snapshot.products.length;
+          const zeroCnt = fullRes.zeroStockCount ?? 0;
+          setCatalogNotice({
+            type: 'ok',
+            text: isAr
+              ? `تم تحديث كتالوج الجرد من جوليب: ${total.toLocaleString()} صنف (شاملة ${zeroCnt.toLocaleString()} صنف رصيد 0) مع بقاء الأصناف المثبّتة محفوظة.`
+              : `Updated stocktake catalog from Juleb: ${total.toLocaleString()} items (including ${zeroCnt.toLocaleString()} zero-stock) while keeping locked items frozen.`,
+          });
+          return;
+        }
+
+        if (liveSnapshot && liveSnapshot.products?.length) {
+          updateActiveSession((prev) => refreshSessionCatalogFromSnapshot(prev, liveSnapshot));
+          setCatalogNotice({
+            type: 'warn',
+            text: fullRes.unsupportedExtension
+              ? isAr
+                ? 'تم التحديث بآخر لقطة متاحة — حدّث إضافة جوليب إلى v2.8.0 لسحب أصناف الرصيد الصفر أيضاً.'
+                : 'Refreshed from cached snapshot — update Juleb extension to v2.8.0 to include 0-stock items.'
+              : fullRes.error ||
+                (isAr
+                  ? 'تعذّر سحب الكتالوج الكامل من الإضافة، تم التحديث من آخر لقطة متاحة.'
+                  : 'Full catalog pull failed; refreshed from cached snapshot.'),
+          });
+          return;
+        }
+
+        setCatalogNotice({
+          type: 'warn',
+          text:
+            fullRes.error ||
+            (isAr
+              ? 'افتح تبويب جوليب (juleb.com) وسجّل الدخول أولاً ثم أعد المحاولة.'
+              : 'Open a Juleb tab (juleb.com) and sign in first, then try again.'),
+        });
+        return;
+      } finally {
+        setFetchingFullCatalog(false);
+      }
+    }
+
     if (!liveSnapshot || !liveSnapshot.products?.length) {
       onTriggerSync();
       return;
@@ -2025,17 +2144,30 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center justify-center gap-3">
-            {liveSnapshot && liveSnapshot.products?.length > 0 ? (
+            {extensionReady || (liveSnapshot && liveSnapshot.products?.length > 0) ? (
               <button
                 type="button"
+                disabled={fetchingFullCatalog}
                 onClick={handleStartNewSessionFromJuleb}
-                className="px-5 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-extrabold flex items-center gap-2 shadow-sm"
+                className="px-5 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 disabled:opacity-60 text-white text-xs font-extrabold flex items-center gap-2 shadow-sm"
               >
-                <Play className="w-4 h-4" />
+                {fetchingFullCatalog ? (
+                  <RefreshCw className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Play className="w-4 h-4" />
+                )}
                 <span>
-                  {isAr
-                    ? `بدء جرد جديد الآن (${liveSnapshot.products.length.toLocaleString()} صنف)`
-                    : `Start New Stocktake (${liveSnapshot.products.length.toLocaleString()} SKUs)`}
+                  {fetchingFullCatalog
+                    ? isAr
+                      ? 'جاري سحب كل أصناف جوليب (شاملة رصيد 0)...'
+                      : 'Pulling all Juleb items (incl. 0-stock)...'
+                    : extensionReady
+                    ? isAr
+                      ? 'بدء جرد جديد (كل أصناف جوليب شاملة رصيد 0)'
+                      : 'Start Stocktake (All Juleb incl. 0-Stock)'
+                    : isAr
+                    ? `بدء جرد جديد الآن (${liveSnapshot!.products.length.toLocaleString()} صنف)`
+                    : `Start New Stocktake (${liveSnapshot!.products.length.toLocaleString()} SKUs)`}
                 </span>
               </button>
             ) : (
@@ -2062,6 +2194,25 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
               <input type="file" accept=".json" onChange={handleImportJsonBackup} className="hidden" />
             </label>
           </div>
+
+          {catalogNotice && (
+            <div
+              className={`max-w-xl mx-auto p-3 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 text-start ${
+                catalogNotice.type === 'ok'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                  : 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200'
+              }`}
+            >
+              <span>{catalogNotice.text}</span>
+              <button
+                type="button"
+                onClick={() => setCatalogNotice(null)}
+                className="p-1 rounded-lg opacity-70 hover:opacity-100 flex-shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Previous Ended / Archived Stocktakes */}
@@ -2392,16 +2543,24 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
               <button
                 type="button"
                 onClick={handleRefreshCatalogOnly}
-                disabled={syncingLive}
-                className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 font-extrabold flex items-center gap-1.5"
+                disabled={syncingLive || fetchingFullCatalog}
+                className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 disabled:opacity-50 text-slate-800 dark:text-slate-100 font-extrabold flex items-center gap-1.5"
                 title={
                   isAr
-                    ? 'تحديث أصناف وأرصدة جوليب للأصناف غير المثبّتة فقط (الأصناف المثبّتة تحتفظ برصيدها وقت التثبيت)'
-                    : 'Refresh Juleb stock for unlocked items only (locked items keep their frozen stock)'
+                    ? 'سحب وتحديث كل أصناف وأرصدة جوليب (شاملة رصيد 0) للأصناف غير المثبّتة فقط — الأصناف المثبّتة تحتفظ برصيدها وقت التثبيت'
+                    : 'Pull all Juleb items (incl. 0-stock) for unlocked items only — locked items keep their frozen stock'
                 }
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${syncingLive ? 'animate-spin' : ''}`} />
-                <span className="hidden xl:inline">{isAr ? 'تحديث جوليب' : 'Refresh Juleb'}</span>
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingLive || fetchingFullCatalog ? 'animate-spin' : ''}`} />
+                <span className="hidden xl:inline">
+                  {fetchingFullCatalog
+                    ? isAr
+                      ? 'جاري السحب...'
+                      : 'Pulling...'
+                    : isAr
+                    ? 'تحديث جوليب'
+                    : 'Refresh Juleb'}
+                </span>
               </button>
 
               <button
@@ -2445,8 +2604,9 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
 
           <button
             type="button"
+            disabled={fetchingFullCatalog || syncingLive}
             onClick={handleStartNewSessionFromJuleb}
-            className="px-3 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white font-extrabold flex items-center gap-1.5 shadow-xs"
+            className="px-3 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 disabled:opacity-50 text-white font-extrabold flex items-center gap-1.5 shadow-xs"
           >
             <PlusCircle className="w-3.5 h-3.5" />
             <span>{isAr ? 'جرد جديد' : 'New Stocktake'}</span>
@@ -2475,6 +2635,25 @@ export const StocktakeWorkspace: React.FC<StocktakeWorkspaceProps> = ({
           </button>
         </div>
       </div>
+
+      {catalogNotice && (
+        <div
+          className={`rounded-2xl border px-4 py-3 text-xs font-bold flex items-center justify-between gap-2 ${
+            catalogNotice.type === 'ok'
+              ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+              : 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200'
+          }`}
+        >
+          <span>{catalogNotice.text}</span>
+          <button
+            type="button"
+            onClick={() => setCatalogNotice(null)}
+            className="p-1 rounded-lg opacity-70 hover:opacity-100 flex-shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Sub-views */}
       {(activeSubTab === 'stocktake_dashboard' || !activeSubTab) && (

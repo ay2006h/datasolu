@@ -530,16 +530,18 @@ export function commitProductSectionCount(
     parsedCode: string;
     deviceName: string;
     source: StocktakeScanEvent['source'];
+    customName?: string;
   }
 ): {
   session: StocktakeSession;
   blockedByLock: boolean;
   newSectionQty: number;
   newTotalQty: number;
+  productName: string;
 } {
   const product = session.products.find((p) => p.key === params.productKey);
   if (!product) {
-    return { session, blockedByLock: false, newSectionQty: 0, newTotalQty: 0 };
+    return { session, blockedByLock: false, newSectionQty: 0, newTotalQty: 0, productName: '' };
   }
 
   const prevRec: StocktakeItemRecord = session.records[product.key] || {
@@ -580,8 +582,21 @@ export function commitProductSectionCount(
       blockedByLock: true,
       newSectionQty: curSecQty,
       newTotalQty: curTotal,
+      productName: product.name,
     };
   }
+
+  const trimmedCustomName = params.customName?.trim();
+  const effectiveName =
+    product.isUnknown && trimmedCustomName && trimmedCustomName !== product.name
+      ? trimmedCustomName
+      : product.name;
+  const nextProducts =
+    effectiveName !== product.name
+      ? session.products.map((p) =>
+          p.key === product.key ? { ...p, name: effectiveName } : p
+        )
+      : session.products;
 
   const rawTarget =
     params.mode === 'add' ? roundQty(curSecQty + params.qty) : roundQty(params.qty);
@@ -628,7 +643,7 @@ export function commitProductSectionCount(
     sectionId: params.sectionId,
     sectionName,
     productKey: product.key,
-    productName: product.name,
+    productName: effectiveName,
     rawCode: params.rawCode,
     parsedCode: params.parsedCode,
     qtyDelta,
@@ -641,6 +656,7 @@ export function commitProductSectionCount(
     session: {
       ...session,
       updatedAt: now,
+      products: nextProducts,
       records: {
         ...session.records,
         [product.key]: nextRec,
@@ -650,6 +666,7 @@ export function commitProductSectionCount(
     blockedByLock: false,
     newSectionQty: nextSecQty,
     newTotalQty: nextTotal,
+    productName: effectiveName,
   };
 }
 
@@ -944,8 +961,22 @@ export function addUnknownBarcodeAndCount(
   const match = matchCodeInBarcodeIndex(params.parsedCode || params.rawCode, index);
   if (match.productKey) {
     const existing = session.products.find((p) => p.key === match.productKey)!;
-    const res = applyProductCountDelta(session, {
-      productKey: existing.key,
+    const trimmedCustomName = params.customName?.trim();
+    const renamedExisting =
+      existing.isUnknown && trimmedCustomName && trimmedCustomName !== existing.name
+        ? { ...existing, name: trimmedCustomName }
+        : existing;
+    const preSession =
+      renamedExisting !== existing
+        ? {
+            ...session,
+            products: session.products.map((p) =>
+              p.key === existing.key ? renamedExisting : p
+            ),
+          }
+        : session;
+    const res = applyProductCountDelta(preSession, {
+      productKey: renamedExisting.key,
       sectionId: params.sectionId,
       delta: params.qty,
       rawCode: params.rawCode,
@@ -955,7 +986,7 @@ export function addUnknownBarcodeAndCount(
     });
     return {
       session: res.session,
-      product: existing,
+      product: renamedExisting,
       newSectionQty: res.newSectionQty,
       newTotalQty: res.newTotalQty,
     };

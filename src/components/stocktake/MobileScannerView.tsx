@@ -17,6 +17,7 @@ import {
   X,
   Minus,
   Loader2,
+  Edit3,
 } from 'lucide-react';
 import { StocktakePeerHostMessage, StocktakeSection } from '../../types';
 import { StocktakePeerClient } from '../../utils/stocktakePeerSync';
@@ -154,7 +155,13 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({ roomCode, 
         setModalLookup({ ...msg, rawCode: meta?.rawCode || msg.parsedCode });
         setModalMode(msg.currentSectionQty > 0 ? 'add' : 'set');
         setModalQtyStr(String(scanQtyRef.current || 1));
-        setModalCustomName(msg.found ? msg.productName : `صنف غير معرّف (${msg.parsedCode})`);
+        setModalCustomName(
+          msg.found
+            ? msg.productName
+            : isAr
+            ? `صنف غير معرّف (${msg.parsedCode})`
+            : `Unknown Item (${msg.parsedCode})`
+        );
         setModalAllowUnlock(false);
         if (msg.sectionLocked) playScanSound('locked');
         else if (!msg.found) playScanSound('unknown');
@@ -295,7 +302,7 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({ roomCode, 
         qty: qtyVal,
         lock,
         unlockFirst: modalLookup.sectionLocked && modalAllowUnlock,
-        customName: !modalLookup.found ? modalCustomName.trim() : undefined,
+        customName: !modalLookup.found || modalLookup.isUnknown ? modalCustomName.trim() : undefined,
         deviceName: deviceNameRef.current || 'Phone',
       });
       closeMobileModal();
@@ -688,27 +695,43 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({ roomCode, 
             ? Math.round((projTotal - modalLookup.systemStock) * 1000) / 1000
             : undefined;
         const lockedBlocked = modalLookup.sectionLocked && !modalAllowUnlock;
+        const canEditName = !modalLookup.found || Boolean(modalLookup.isUnknown);
 
         return (
           <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-end sm:items-center justify-center p-3">
             <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-4 space-y-3.5 shadow-2xl">
               <div className="flex items-start justify-between gap-2 border-b border-slate-800 pb-2.5">
-                <div className="min-w-0 space-y-1">
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-brand-950 text-brand-300 border border-brand-800 text-[10px] font-black">
-                    <Layers className="w-3 h-3" />
-                    <span>{modalLookup.sectionName}</span>
-                  </span>
-                  {modalLookup.found ? (
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-brand-950 text-brand-300 border border-brand-800 text-[10px] font-black">
+                      <Layers className="w-3 h-3" />
+                      <span>{modalLookup.sectionName}</span>
+                    </span>
+                    {canEditName && (
+                      <span className="px-2 py-0.5 rounded-full bg-purple-950 text-purple-300 border border-purple-700 text-[10px] font-black">
+                        {isAr ? 'صنف جديد / غير موجود في جوليب' : 'New / Not in Juleb'}
+                      </span>
+                    )}
+                  </div>
+                  {canEditName ? (
+                    <div className="space-y-1 pt-0.5">
+                      <label className="text-[10px] font-extrabold text-purple-300 flex items-center gap-1">
+                        <Edit3 className="w-3 h-3" />
+                        <span>{isAr ? 'اسم الصنف الجديد (يمكنك تعديله)' : 'New Item Name (Editable)'}</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={modalCustomName}
+                        disabled={lockedBlocked}
+                        onChange={(e) => setModalCustomName(e.target.value)}
+                        placeholder={isAr ? 'اكتب اسم الصنف الجديد...' : 'Enter new item name...'}
+                        className="w-full px-2.5 py-1.5 rounded-xl bg-slate-950 border border-purple-700 text-sm font-black text-white disabled:opacity-50"
+                      />
+                    </div>
+                  ) : (
                     <div className="text-base font-black text-white leading-snug">
                       {modalLookup.productName}
                     </div>
-                  ) : (
-                    <input
-                      type="text"
-                      value={modalCustomName}
-                      onChange={(e) => setModalCustomName(e.target.value)}
-                      className="w-full px-2.5 py-1.5 rounded-xl bg-slate-950 border border-purple-700 text-sm font-black text-white"
-                    />
                   )}
                   <div className="text-[11px] font-mono text-slate-400" dir="ltr">
                     {modalLookup.parsedCode} • {modalLookup.category}

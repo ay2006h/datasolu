@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Lock, Unlock, CheckCircle2, Layers, X, AlertTriangle, Plus, Minus } from 'lucide-react';
+import { Lock, Unlock, CheckCircle2, Layers, X, AlertTriangle, Plus, Minus, Edit3 } from 'lucide-react';
 import { formatCurrency } from '../../utils/currencyManager';
 
 export interface ScanLookupPayload {
@@ -45,8 +45,13 @@ export const ScanQuantityModal: React.FC<ScanQuantityModalProps> = ({
     lookup.currentSectionQty > 0 ? 'add' : 'set'
   );
   const [qtyStr, setQtyStr] = useState<string>('1');
+  const canEditName = !lookup.found || lookup.isUnknown;
   const [customName, setCustomName] = useState<string>(
-    lookup.found ? lookup.productName : `صنف غير معرّف (${lookup.parsedCode})`
+    lookup.found
+      ? lookup.productName
+      : isAr
+      ? `صنف غير معرّف (${lookup.parsedCode})`
+      : `Unknown Item (${lookup.parsedCode})`
   );
   const [allowUnlockEdit, setAllowUnlockEdit] = useState<boolean>(false);
 
@@ -95,7 +100,7 @@ export const ScanQuantityModal: React.FC<ScanQuantityModalProps> = ({
       qty: numericQty,
       lock,
       unlockFirst: lookup.sectionLocked && allowUnlockEdit,
-      customName: !lookup.found ? customName.trim() : undefined,
+      customName: canEditName ? customName.trim() : undefined,
     });
   };
 
@@ -121,25 +126,32 @@ export const ScanQuantityModal: React.FC<ScanQuantityModalProps> = ({
                 <Layers className="w-3 h-3" />
                 <span>{lookup.sectionName}</span>
               </span>
-              {!lookup.found && (
+              {canEditName && (
                 <span className="px-2.5 py-0.5 rounded-full bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 text-[11px] font-black">
-                  {isAr ? 'غير موجود في جوليب' : 'Not in Juleb'}
+                  {isAr ? 'صنف جديد / غير موجود في جوليب' : 'New / Not in Juleb'}
                 </span>
               )}
             </div>
 
-            {lookup.found ? (
+            {canEditName ? (
+              <div className="space-y-1 pt-0.5">
+                <label className="text-[11px] font-extrabold text-purple-700 dark:text-purple-300 flex items-center gap-1">
+                  <Edit3 className="w-3 h-3" />
+                  <span>{isAr ? 'اسم الصنف الجديد (يمكنك تعديله)' : 'New Item Name (Editable)'}</span>
+                </label>
+                <input
+                  type="text"
+                  value={customName}
+                  disabled={isLockedBlocked}
+                  onChange={(e) => setCustomName(e.target.value)}
+                  placeholder={isAr ? 'اكتب اسم الصنف الجديد...' : 'Enter new item name...'}
+                  className="w-full px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-purple-300 dark:border-purple-700 text-sm font-black text-slate-900 dark:text-white disabled:opacity-50"
+                />
+              </div>
+            ) : (
               <h3 className="text-base sm:text-lg font-black text-slate-900 dark:text-white leading-snug">
                 {lookup.productName}
               </h3>
-            ) : (
-              <input
-                type="text"
-                value={customName}
-                onChange={(e) => setCustomName(e.target.value)}
-                placeholder={isAr ? 'اسم الصنف غير المعرّف...' : 'Unknown item name...'}
-                className="w-full px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-purple-300 dark:border-purple-700 text-sm font-black text-slate-900 dark:text-white"
-              />
             )}
 
             <div className="text-xs text-slate-500 dark:text-slate-400 font-mono" dir="ltr">
